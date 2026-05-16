@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sentinel-RS | Monitor de Segurança de Rede Next-Gen</title>
+    <meta name="description" content="Monitor de segurança de rede local de alto desempenho, escrito em Rust. Proteção contra ransomware, port scans e malwares com interface glassmorphic.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&family=Outfit:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" href="favicon.ico" type="image/x-icon">
+</head>
+<body>
+    <div class="cursor"></div>
+    <div class="cursor-follower"></div>
+    <header>
+        <nav class="container">
+            <div class="logo">
+                <span class="logo-icon">🛡️</span>
+                <span class="logo-text">Sentinel-RS</span>
+            </div>
+            <ul class="nav-links">
+                <li><a href="#features">Recursos</a></li>
+                <li><a href="#tech">Tecnologia</a></li>
+                <li><a href="#start">Começar</a></li>
+                <li><a href="https://github.com/lhcbernardes/Sentinel" class="btn btn-outline">GitHub</a></li>
+            </ul>
+        </nav>
+    </header>
+
+    <main>
+        <section class="hero">
+            <div class="container hero-grid">
+                <div class="hero-content">
+                    <div class="badge">Disponível Gratuitamente</div>
+                    <h1>Segurança de Rede de <span class="text-gradient">Alta Performance</span></h1>
+                    <p>O Sentinel-RS é um monitor de rede localizado, leve e poderoso, projetado em Rust para proteger sua conexão contra ameaças modernas em tempo real.</p>
+                    <div class="hero-btns">
+                        <a href="https://github.com/lhcbernardes/Sentinel/releases" class="btn btn-primary">Download Grátis</a>
+                        <a href="#features" class="btn btn-secondary">Ver Recursos</a>
+                    </div>
+                </div>
+                <div class="hero-image">
+                    <div class="image-wrapper">
+                        <img src="dashboard.png" alt="Sentinel-RS Dashboard Mockup">
+                        <div class="glow"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="simulation">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Sentinel em <span class="text-gradient">Ação</span></h2>
+                    <p>Simulação em tempo real de detecção e bloqueio de ameaças.</p>
+                </div>
+                <div class="sim-container">
+                    <div class="sim-header">
+                        <span>NETWORK_INTERFACE: eth0</span>
+                        <span>STATUS: ACTIVE SCANNING</span>
+                    </div>
+                    <div id="sim-log" class="sim-log">
+                        <!-- Logs dynamically inserted here -->
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="features" class="features">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Proteção <span class="text-gradient">Inteligente</span></h2>
+                    <p>Funcionalidades avançadas para manter sua infraestrutura segura e visível.</p>
+                </div>
+                <div class="feature-grid">
+                    <div class="feature-card">
+                        <div class="feature-icon">🔍</div>
+                        <h3>Packet Sniffer</h3>
+                        <p>Captura de pacotes em tempo real via pcap com processamento paralelo de baixa latência.</p>
+                    </div>
+                    <div class="feature-card">
+                        <div class="feature-icon">🚨</div>
+                        <h3>Detecção de Anomalias</h3>
+                        <p>Identifica scans de portas e comportamentos suspeitos de ransomware via análise heurística.</p>
+                    </div>
+                    <div class="feature-card">
+                        <div class="feature-icon">🛡️</div>
+                        <h3>DNS Sinkhole</h3>
+                        <p>Bloqueio instantâneo de domínios maliciosos e rastreadores integrando listas globais de threat intel.</p>
+                    </div>
+                    <div class="feature-card">
+                        <div class="feature-icon">🖥️</div>
+                        <h3>Dashboard Premium</h3>
+                        <p>Interface Glassmorphic com gráficos neon imersivos e streaming de eventos ao vivo (SSE).</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="tech" class="tech">
+            <div class="container">
+                <div class="tech-content">
+                    <div class="tech-text">
+                        <h2>Engenharia de <span class="text-gradient">Elite</span></h2>
+                        <p>Construído com as tecnologias mais rápidas e seguras da atualidade para garantir eficiência máxima sem comprometer recursos do sistema.</p>
+                        <ul class="tech-list">
+                            <li><strong>Rust Core:</strong> Memória segura e performance nativa.</li>
+                            <li><strong>Axum & Tokio:</strong> Backend assíncrono escalável.</li>
+                            <li><strong>Firewall Hooks:</strong> Integração direta com <code>pf</code> (macOS) e <code>iptables</code> (Linux).</li>
+                            <li><strong>Visual Stack:</strong> Tailwind CSS, Chart.js e HTMX.</li>
+                        </ul>
+                    </div>
+                    <div class="tech-stats">
+                        <div class="stat-card">
+                            <span class="stat-value">10x</span>
+                            <span class="stat-label">Mais rápido em atualizações</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-value">0ms</span>
+                            <span class="stat-label">Latência de bloqueio DNS</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="faq">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Perguntas <span class="text-gradient">Frequentes</span></h2>
+                </div>
+                <div class="faq-grid">
+                    <div class="faq-item">
+                        <div class="faq-question">O Sentinel-RS é realmente gratuito? <span>+</span></div>
+                        <div class="faq-answer">Sim, o projeto é totalmente open-source sob a licença Apache 2.0 e está disponível gratuitamente para uso pessoal e comercial.</div>
+                    </div>
+                    <div class="faq-item">
+                        <div class="faq-question">Ele funciona em Windows? <span>+</span></div>
+                        <div class="faq-answer">Sim, temos suporte para Windows via Npcap, além de suporte nativo para macOS e Linux.</div>
+                    </div>
+                    <div class="faq-item">
+                        <div class="faq-question">Preciso de privilégios de administrador? <span>+</span></div>
+                        <div class="faq-answer">Sim, para realizar a captura de pacotes de baixo nível e interagir com o firewall do sistema, permissões de root/sudo são necessárias.</div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="start" class="cta">
+            <div class="container">
+                <div class="cta-box">
+                    <h2>Pronto para proteger sua rede?</h2>
+                    <p>O Sentinel-RS é open-source, gratuito e fácil de instalar.</p>
+                    <a href="https://github.com/lhcbernardes/Sentinel/releases" class="btn btn-primary btn-large">Baixar Agora</a>
+                    <p class="cta-footer">Suporte para macOS, Linux e Windows.</p>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer>
+        <div class="container">
+            <div class="footer-grid">
+                <div class="footer-brand">
+                    <div class="logo">
+                        <span class="logo-icon">🛡️</span>
+                        <span class="logo-text">Sentinel-RS</span>
+                    </div>
+                    <p>Projeto Open Source focado em segurança e privacidade.</p>
+                </div>
+                <div class="footer-links">
+                    <h4>Links</h4>
+                    <ul>
+                        <li><a href="https://github.com/lhcbernardes/Sentinel">Repositório GitHub</a></li>
+                        <li><a href="https://github.com/lhcbernardes/Sentinel/blob/main/LICENSE">Licença Apache 2.0</a></li>
+                        <li><a href="https://github.com/lhcbernardes/Sentinel/issues">Reportar Bug</a></li>
+                    </ul>
+                </div>
+            </div>
+            <div class="footer-bottom">
+                <p>&copy; 2024 Sentinel-RS. Criado com 🦀 Rust.</p>
+            </div>
+        </div>
+    </footer>
+
+    <script src="script.js"></script>
+</body>
+</html>
