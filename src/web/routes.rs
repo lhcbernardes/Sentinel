@@ -1,5 +1,4 @@
 use askama::Template;
-use axum::http::{header, Method};
 use axum::{
     extract::State,
     response::sse::{Event, Sse},
@@ -10,7 +9,6 @@ use axum::{
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tower_http::cors::CorsLayer;
 use dashmap::DashMap;
 
 use crate::anomaly::detector::Alert;
@@ -438,24 +436,106 @@ pub async fn event_stream(
     Sse::new(stream)
 }
 
+// ─── security headers middleware ──────────────────────────────────────────────
+
+async fn security_headers(
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> impl axum::response::IntoResponse {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+
+    headers.insert(
+        axum::http::header::STRICT_TRANSPORT_SECURITY,
+        "max-age=31536000; includeSubDomains".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net https://unpkg.com 'unsafe-inline' 'unsafe-eval'; style-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws:; frame-ancestors 'none'"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        "nosniff".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        "DENY".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        "strict-origin-when-cross-origin".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("permissions-policy"),
+        "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-xss-protection"),
+        "0".parse().unwrap(),
+    );
+
+    response
+}
+
+// ─── CORS middleware (whitelist-based, sem credentials) ───────────────────────
+
+fn allowed_origins() -> Vec<String> {
+    std::env::var("ALLOWED_ORIGINS")
+        .unwrap_or_else(|_| "http://localhost:8080".to_string())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+async fn cors_middleware(
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> impl axum::response::IntoResponse {
+    let origins = allowed_origins();
+    let origin = request
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let is_allowed = origin
+        .as_ref()
+        .is_some_and(|o| origins.iter().any(|a| a == o));
+
+    let mut response = next.run(request).await;
+
+    if let Some(ref origin) = origin {
+        if is_allowed {
+            response.headers_mut().insert(
+                axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                origin.parse().unwrap(),
+            );
+            response.headers_mut().insert(
+                axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                "GET, POST, PUT, DELETE".parse().unwrap(),
+            );
+            response.headers_mut().insert(
+                axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "Content-Type, Authorization".parse().unwrap(),
+            );
+            response.headers_mut().insert(
+                axum::http::header::VARY,
+                "Origin".parse().unwrap(),
+            );
+        }
+    }
+
+    response
+}
+
 // ─── router ───────────────────────────────────────────────────────────────────
 
 pub fn create_router(state: Arc<AppState>) -> Router {
-    // CORS restrito: usa ALLOWED_ORIGIN env var.
-    // Padrão: localhost:8080 (sem wildcard).
-    let allowed_origin =
-        std::env::var("ALLOWED_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".to_string());
-
-    let cors_origin: axum::http::HeaderValue = allowed_origin
-        .parse()
-        .unwrap_or_else(|_| "http://localhost:8080".parse().unwrap());
-
-    let cors = CorsLayer::new()
-        .allow_origin(cors_origin)
-        .allow_methods(vec![Method::GET, Method::POST, Method::PUT, Method::DELETE])
-        .allow_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION])
-        .allow_credentials(true);
-
     Router::new()
         // Login page (public)
         .route("/login", get(login))
@@ -494,8 +574,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             state.clone(),
             super::auth::auth_middleware,
         ))
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(tower_http::compression::CompressionLayer::new())
-        .layer(cors)
+        .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
