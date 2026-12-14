@@ -9,14 +9,14 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::auth::UserRole;
+use crate::auth::{LoginError, UserRole};
 use crate::AppState;
 
 use crate::web::api::{
     ApiResponse, BlocklistResponse, DnsQueryResponse, GeoBlockRequest, GeoStatusResponse,
     StatusResponse, TrafficStatsResponse,
 };
-use crate::web::auth::{extract_token, require_admin, require_auth, session_cookie};
+use crate::web::auth::{client_ip, extract_token, require_admin, require_auth, session_cookie};
 use crate::web::security_routes::{blocking, fail};
 
 #[derive(Debug, Deserialize)]
@@ -171,19 +171,23 @@ fn with_session(login: crate::auth::LoginResponse) -> Response {
 async fn api_login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<crate::auth::LoginRequest>,
 ) -> Response {
     let Ok(_slot) = state.login_slots.clone().acquire_owned().await else {
         return unauthorized("Serviço encerrando");
     };
-    let (s, ip) = (state.clone(), peer.ip());
+    let (s, ip) = (state.clone(), client_ip(peer, &headers));
     let name: String = payload
         .username
         .chars()
         .filter(|c| !c.is_control())
         .take(32)
         .collect();
-    match blocking(move || s.auth.login(payload, ip)).await {
+    let result = blocking(move || Ok(s.auth.login(payload, ip)))
+        .await
+        .unwrap_or_else(|e| Err(LoginError::Internal(e)));
+    match result {
         Ok(r) => {
             state
                 .logs
@@ -191,10 +195,14 @@ async fn api_login(
             with_session(r)
         }
         Err(e) => {
-            state
-                .logs
-                .warning("auth", &format!("Failed sign-in as \"{name}\" from {ip}"));
-            unauthorized(&e)
+            // Refusals by the limit stay out of the log, otherwise anyone could
+            // push the other records out of it.
+            if !matches!(e, LoginError::Limited(_)) {
+                state
+                    .logs
+                    .warning("auth", &format!("Failed sign-in as \"{name}\" from {ip}"));
+            }
+            unauthorized(&e.to_string())
         }
     }
 }
@@ -628,9 +636,8 @@ async fn api_user_password(
             return fail(StatusCode::BAD_REQUEST, "Informe a senha atual".to_string());
         };
         let (s, name) = (state.clone(), username.clone());
-        let correct = blocking(move || Ok(s.auth.verify_current_password(&name, &old))).await;
-        if correct != Ok(true) {
-            return fail(StatusCode::FORBIDDEN, "Senha atual incorreta".to_string());
+        if let Err(e) = blocking(move || s.auth.confirm_password(&name, &old)).await {
+            return fail(StatusCode::FORBIDDEN, e);
         }
     }
     state.logs.info(

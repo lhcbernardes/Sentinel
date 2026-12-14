@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refactored blocking system with cross-platform support
 
 ### Fixed
+- Security: a sign-in or renewal under way could survive a password change, a demotion or the removal of the user
+- Security: the installer opened firewall ports without checking that they belonged to Sentinel, and left them open after removal
+- Security: the panel limits connections in total and per address, and closes silent ones
+- Security: refused sign-ins can no longer push other records out of the log, which now also goes to the service log
+- Security: confirming the current password has an attempt limit
+- Security: `TRUSTED_PROXY` gives each visitor behind a reverse proxy their own sign-in limit
 - Known devices were announced as new after a restart or five quiet minutes
 - Ordinary browsing was reported as port scan and password attempts; only new connections count now
 - DNS filter left allowed names unanswered; it now forwards them, and blocks subdomains too

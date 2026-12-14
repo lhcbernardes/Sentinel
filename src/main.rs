@@ -356,6 +356,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut drain_rx = stop_rx.clone();
     let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    // `tap_io` is what lets axum hand the visitor's address to the handlers.
+    let listener = axum::serve::ListenerExt::tap_io(
+        web::listener::LimitedListener::new(listener, web::auth::trusted_proxy()),
+        |_| {},
+    );
     let server = axum::serve(listener, service).with_graceful_shutdown(async move {
         let _ = drain_rx.wait_for(|stop| *stop).await;
     });

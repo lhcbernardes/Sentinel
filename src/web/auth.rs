@@ -5,6 +5,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::auth::JwtPayload;
@@ -89,6 +90,33 @@ fn has_metrics_token(headers: &HeaderMap) -> bool {
             == 0
 }
 
+/// The reverse proxy in front of the panel, when there is one.
+pub fn trusted_proxy() -> Option<IpAddr> {
+    let ip: IpAddr = std::env::var("TRUSTED_PROXY").ok()?.trim().parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+/// Who is really asking. `X-Forwarded-For` only counts when the connection
+/// comes from the configured proxy: anyone else could write what they like.
+pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    forwarded_ip(peer.ip().to_canonical(), trusted_proxy(), headers)
+}
+
+fn forwarded_ip(peer: IpAddr, proxy: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+    if proxy != Some(peer) {
+        return peer;
+    }
+    // The proxy adds its entry at the end; the ones before came from outside.
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .map_or(peer, |ip| ip.to_canonical())
+}
+
 pub fn cookie_secure() -> bool {
     std::env::var("COOKIE_SECURE").is_ok_and(|v| v == "true")
 }
@@ -163,4 +191,25 @@ fn unauthorized(msg: &str) -> Response {
 
 fn forbidden(msg: &str) -> Response {
     refuse(StatusCode::FORBIDDEN, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_address_is_believed_only_from_the_proxy() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (proxy, client) = (ip("192.0.2.1"), ip("198.51.100.7"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.7"),
+        );
+        assert_eq!(forwarded_ip(proxy, Some(proxy), &headers), client);
+        assert_eq!(forwarded_ip(proxy, None, &headers), proxy);
+        let stranger = ip("192.0.2.66");
+        assert_eq!(forwarded_ip(stranger, Some(proxy), &headers), stranger);
+        assert_eq!(forwarded_ip(proxy, Some(proxy), &HeaderMap::new()), proxy);
+    }
 }

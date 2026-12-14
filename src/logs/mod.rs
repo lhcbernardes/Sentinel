@@ -87,7 +87,16 @@ impl LogManager {
         }
     }
 
+    /// The list on screen is short and lives in memory, so every record also
+    /// goes to the service log, which survives a restart.
     pub fn log(&self, entry: LogEntry) {
+        let (category, message) = (&entry.category, &entry.message);
+        match entry.level {
+            LogLevel::Debug => tracing::debug!("[{category}] {message}"),
+            LogLevel::Info => tracing::info!("[{category}] {message}"),
+            LogLevel::Warning => tracing::warn!("[{category}] {message}"),
+            LogLevel::Error | LogLevel::Critical => tracing::error!("[{category}] {message}"),
+        }
         let mut logs = self.logs.write();
 
         if logs.len() >= self.max_size {

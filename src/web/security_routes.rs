@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::honeypot::IpsPolicy;
 use crate::web::api::ApiResponse;
-use crate::web::auth::require_admin;
+use crate::web::auth::{client_ip, require_admin};
 use crate::AppState;
 
 type S = State<Arc<AppState>>;
@@ -207,7 +207,7 @@ async fn block(
         Ok(ip) => ip,
         Err(e) => return bad(e),
     };
-    if ip == peer.ip().to_canonical().to_string() {
+    if ip == client_ip(peer, &headers).to_string() {
         return bad("Este é o endereço que você está usando agora");
     }
     let (s, addr) = (state.clone(), ip.clone());

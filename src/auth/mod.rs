@@ -218,6 +218,23 @@ struct LoginAttemptRecord {
     window_start: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    Invalid,
+    /// Refused without looking at the password.
+    Limited(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("Credenciais inválidas"),
+            Self::Limited(e) | Self::Internal(e) => f.write_str(e),
+        }
+    }
+}
+
 // ─── AuthManager ────────────────────────────────────────────────────────────
 
 pub struct AuthManager {
@@ -237,7 +254,7 @@ pub struct AuthManager {
 
 /// Endereço usado no limite de tentativas. Em IPv6 vale a rede /64, porque
 /// um único cliente costuma controlar a faixa inteira.
-fn attempt_source(ip: IpAddr) -> String {
+pub(crate) fn attempt_source(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let s = v6.segments();
@@ -341,7 +358,7 @@ impl AuthManager {
             let age = now_secs().saturating_sub(entry.window_start);
             if age <= LOCKOUT_WINDOW_SECS && entry.count >= max {
                 return Err(format!(
-                    "Muitas tentativas de login. Tente novamente em {} segundos.",
+                    "Muitas tentativas. Tente novamente em {} segundos.",
                     LOCKOUT_WINDOW_SECS - age
                 ));
             }
@@ -365,19 +382,19 @@ impl AuthManager {
 
     // ── login / logout ─────────────────────────────────────────────────────
 
-    /// Autentica um usuário. Retorna `Err` com mensagem legível em caso de
-    /// credenciais inválidas ou limite atingido. Calcula argon2: chame por
+    /// Autentica um usuário. Calcula argon2: chame por
     /// `spawn_blocking` em código assíncrono.
-    pub fn login(&self, request: LoginRequest, ip: IpAddr) -> Result<LoginResponse, String> {
+    pub fn login(&self, request: LoginRequest, ip: IpAddr) -> Result<LoginResponse, LoginError> {
         let source = attempt_source(ip);
-        self.check_rate_limit(&source, MAX_ATTEMPTS_PER_IP)?;
-        let invalid = || "Credenciais inválidas".to_string();
+        self.check_rate_limit(&source, MAX_ATTEMPTS_PER_IP)
+            .map_err(LoginError::Limited)?;
         if request.username.len() > 64 || request.password.len() > MAX_PASSWORD_LEN {
             self.record_failed_attempt(source);
-            return Err(invalid());
+            return Err(LoginError::Invalid);
         }
         let key = format!("{}@{source}", request.username);
-        self.check_rate_limit(&key, MAX_LOGIN_ATTEMPTS)?;
+        self.check_rate_limit(&key, MAX_LOGIN_ATTEMPTS)
+            .map_err(LoginError::Limited)?;
 
         let user = self.users.read().get(&request.username).cloned();
         let hash = user.as_ref().map_or(&self.dummy_hash, |u| &u.password_hash);
@@ -385,24 +402,45 @@ impl AuthManager {
         match user {
             Some(user) if matches => {
                 self.login_attempts.write().remove(&key);
-                self.issue_token(user.username, user.role.as_str().to_string())
+                self.open_session(&user)
             }
             _ => {
                 self.record_failed_attempt(key);
                 self.record_failed_attempt(source);
-                Err(invalid())
+                Err(LoginError::Invalid)
             }
         }
     }
 
-    /// Cria um novo par (token, LoginResponse) para o usuário/role informados.
-    /// Chamado internamente por `login` e `renew_token`.
-    fn issue_token(&self, username: String, role: String) -> Result<LoginResponse, String> {
+    /// Abre a sessão de quem acabou de provar a senha. A conferência leva
+    /// tempo, e nesse meio a conta pode ter mudado: com a lista de sessões
+    /// travada, ou a mudança já aparece aqui, ou `revoke_sessions` vem depois
+    /// e derruba esta sessão também.
+    fn open_session(&self, verified: &User) -> Result<LoginResponse, LoginError> {
+        let mut sessions = self.sessions.write();
+        let unchanged =
+            self.users.read().get(&verified.username).is_some_and(|u| {
+                u.password_hash == verified.password_hash && u.role == verified.role
+            });
+        if !unchanged {
+            return Err(LoginError::Invalid);
+        }
+        self.issue_token(&mut sessions, verified)
+            .map_err(LoginError::Internal)
+    }
+
+    /// Cria o token e o registra entre as sessões ativas.
+    fn issue_token(
+        &self,
+        sessions: &mut HashMap<String, JwtPayload>,
+        user: &User,
+    ) -> Result<LoginResponse, String> {
+        let role = user.role.as_str().to_string();
         let now = now_secs() as usize;
         let expiry = now + JWT_EXPIRY_SECS as usize;
 
         let payload = JwtPayload {
-            sub: username.clone(),
+            sub: user.username.clone(),
             role: role.clone(),
             exp: expiry,
             iat: now,
@@ -416,14 +454,14 @@ impl AuthManager {
         )
         .map_err(|e| format!("Falha ao gerar token: {}", e))?;
 
-        self.sessions.write().insert(token.clone(), payload);
+        sessions.insert(token.clone(), payload);
 
         Ok(LoginResponse {
             token,
             expires_at: expiry as u64,
             user: UserInfo {
-                created_at: self.users.read().get(&username).map_or(0, |u| u.created_at),
-                username,
+                created_at: user.created_at,
+                username: user.username.clone(),
                 role,
             },
         })
@@ -460,10 +498,12 @@ impl AuthManager {
     pub fn renew_token(&self, token: &str) -> Option<LoginResponse> {
         let payload = self.verify_token(token)?;
 
-        // Revoga o token atual antes de emitir o novo
-        self.sessions.write().remove(token);
-
-        self.issue_token(payload.sub, payload.role).ok()
+        // Troca feita com a lista travada: um token revogado neste instante não
+        // dá origem a outro, e o papel é sempre o atual.
+        let mut sessions = self.sessions.write();
+        sessions.remove(token)?;
+        let user = self.users.read().get(&payload.sub).cloned()?;
+        self.issue_token(&mut sessions, &user).ok()
     }
 
     pub fn is_admin(&self, token: &str) -> bool {
@@ -547,15 +587,24 @@ impl AuthManager {
             .collect()
     }
 
-    /// Verifica se `password` corresponde à senha atual do usuário (para
-    /// exigir confirmação antes de troca de senha).
-    pub fn verify_current_password(&self, username: &str, password: &str) -> bool {
+    /// Confere a senha atual antes de uma troca, com o mesmo limite de
+    /// tentativas do login: uma sessão esquecida aberta não serve para
+    /// descobrir a senha.
+    pub fn confirm_password(&self, username: &str, password: &str) -> Result<(), String> {
+        let key = format!("confirm:{username}");
+        self.check_rate_limit(&key, MAX_LOGIN_ATTEMPTS)?;
         let hash = self
             .users
             .read()
             .get(username)
             .map(|u| u.password_hash.clone());
-        hash.is_some_and(|h| verify_password(password, &h))
+        if password.len() <= MAX_PASSWORD_LEN && hash.is_some_and(|h| verify_password(password, &h))
+        {
+            self.login_attempts.write().remove(&key);
+            return Ok(());
+        }
+        self.record_failed_attempt(key);
+        Err("Senha atual incorreta".to_string())
     }
 
     /// Troca a senha e encerra todas as sessões abertas do usuário.
@@ -624,7 +673,7 @@ mod tests {
         (auth, dir)
     }
 
-    fn login(auth: &AuthManager, user: &str, password: &str) -> Result<LoginResponse, String> {
+    fn login(auth: &AuthManager, user: &str, password: &str) -> Result<LoginResponse, LoginError> {
         auth.login(
             LoginRequest {
                 username: user.into(),
@@ -678,6 +727,72 @@ mod tests {
         assert!(auth.verify_token(&token).is_none());
     }
 
+    /// The account changes while the password is still being checked.
+    #[test]
+    fn a_sign_in_under_way_does_not_survive_a_change() {
+        let (auth, _d) = auth();
+        auth.add_user("maria".into(), "Another#Pass9".into(), UserRole::Admin)
+            .unwrap();
+        let current = || auth.users.read().get("maria").cloned().unwrap();
+
+        let verified = current();
+        auth.set_role("maria", UserRole::Viewer).unwrap();
+        assert!(auth.open_session(&verified).is_err());
+
+        let verified = current();
+        auth.change_password("maria", "Yet#Another7").unwrap();
+        assert!(auth.open_session(&verified).is_err());
+
+        let verified = current();
+        auth.delete_user("maria").unwrap();
+        assert!(auth.open_session(&verified).is_err());
+        assert!(auth.sessions.read().is_empty());
+    }
+
+    /// Real threads: someone signs in and renews without pause while the
+    /// password is changed. Nothing they obtained may remain valid.
+    #[test]
+    fn changing_the_password_evicts_whoever_keeps_signing_in() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (auth, _d) = auth();
+        let stop = AtomicBool::new(false);
+        let tokens = parking_lot::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(r) = login(&auth, "admin", PASSWORD) else {
+                            continue;
+                        };
+                        let renewed = auth.renew_token(&r.token).map(|r| r.token);
+                        tokens
+                            .lock()
+                            .extend([Some(r.token), renewed].into_iter().flatten());
+                    }
+                });
+            }
+            while tokens.lock().len() < 4 {
+                std::thread::yield_now();
+            }
+            auth.change_password("admin", "Yet#Another7").unwrap();
+            // Long enough for the sign-ins under way to finish.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(tokens.lock().iter().all(|t| auth.verify_token(t).is_none()));
+    }
+
+    #[test]
+    fn guessing_the_current_password_is_limited() {
+        let (auth, _d) = auth();
+        for _ in 0..MAX_LOGIN_ATTEMPTS {
+            assert!(auth.confirm_password("admin", "wrong").is_err());
+        }
+        assert!(auth.confirm_password("admin", PASSWORD).is_err());
+        // Signing in has its own count.
+        assert!(login(&auth, "admin", PASSWORD).is_ok());
+    }
+
     #[test]
     fn last_admin_is_kept() {
         let (auth, _d) = auth();
@@ -691,9 +806,10 @@ mod tests {
         for _ in 0..MAX_LOGIN_ATTEMPTS {
             assert!(login(&auth, "admin", "wrong").is_err());
         }
-        assert!(login(&auth, "admin", PASSWORD)
-            .unwrap_err()
-            .starts_with("Muitas"));
+        assert!(matches!(
+            login(&auth, "admin", PASSWORD),
+            Err(LoginError::Limited(_))
+        ));
         // The real administrator, elsewhere, is not locked out.
         let request = LoginRequest {
             username: "admin".into(),
