@@ -289,7 +289,11 @@ impl HoneypotManager {
                 } else {
                     read_payload(socket).await
                 };
-                manager.record(ip, port, service, detail);
+                // Writes to the database and may run the firewall command.
+                let _ = tokio::task::spawn_blocking(move || {
+                    manager.record(ip, port, service, detail);
+                })
+                .await;
             });
         }
     }

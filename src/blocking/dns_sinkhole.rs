@@ -157,8 +157,8 @@ impl DnsSinkhole {
         }
 
         let question = self.extract_question_section(packet);
-        if let Some(ip) = rewrite {
-            return Decision::Answer(address_reply(packet, question, ip));
+        if let Some(r) = rewrite {
+            return Decision::Answer(address_reply(packet, question, r.ip, r.ttl));
         }
         if blocked {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
@@ -262,7 +262,7 @@ fn header(query: &[u8], rcode: u8, answers: u8, question: Vec<u8>) -> Vec<u8> {
 
 /// Answers only the record type that was asked: an IPv4 name asked for IPv6
 /// exists but has no such address.
-fn address_reply(query: &[u8], question: Vec<u8>, ip: IpAddr) -> Vec<u8> {
+fn address_reply(query: &[u8], question: Vec<u8>, ip: IpAddr, ttl: u32) -> Vec<u8> {
     let asked = question
         .len()
         .checked_sub(4)
@@ -277,7 +277,8 @@ fn address_reply(query: &[u8], question: Vec<u8>, ip: IpAddr) -> Vec<u8> {
     let mut reply = header(query, NOERROR, 1, question);
     reply.extend([0xC0, 0x0C]); // name: the one in the question
     reply.extend(kind.to_be_bytes());
-    reply.extend([0, 1, 0, 0, 1, 0x2C]); // class IN, 300 seconds
+    reply.extend([0, 1]); // class IN
+    reply.extend(ttl.to_be_bytes());
     reply.extend((data.len() as u16).to_be_bytes());
     reply.extend(data);
     reply
@@ -324,7 +325,7 @@ mod tests {
             while let Ok((len, from)) = upstream.recv_from(&mut buf).await {
                 let q = buf[..len].to_vec();
                 let question = q[12..].to_vec();
-                let reply = address_reply(&q, question, "192.0.2.7".parse().unwrap());
+                let reply = address_reply(&q, question, "192.0.2.7".parse().unwrap(), 300);
                 upstream.send_to(&reply, from).await.unwrap();
             }
         });
@@ -364,9 +365,23 @@ mod tests {
     }
 
     #[test]
+    fn local_name_is_answered_with_its_own_lifetime() {
+        let names = Arc::new(DnsRewriteManager::new());
+        let ip = "192.168.0.2".parse().unwrap();
+        names.add_record("nas.casa".into(), ip, 10, true, None);
+        let upstream = "127.0.0.1:1".parse().unwrap();
+        let dns = DnsSinkhole::new(Arc::new(Blocklist::new()), names, upstream);
+        let Decision::Answer(reply) = dns.decide(&query(1, "nas.casa", TYPE_A), ip) else {
+            panic!("not answered");
+        };
+        // Lifetime (4 bytes), length (2) and the address (4) end the reply.
+        assert!(reply.ends_with(&[0, 0, 0, 10, 0, 4, 192, 168, 0, 2]));
+    }
+
+    #[test]
     fn ipv4_name_asked_for_ipv6_has_no_answer() {
         let q = query(1, "nas.casa", TYPE_AAAA);
-        let reply = address_reply(&q, q[12..].to_vec(), "192.168.0.2".parse().unwrap());
+        let reply = address_reply(&q, q[12..].to_vec(), "192.168.0.2".parse().unwrap(), 300);
         assert_eq!((reply[3] & 0x0F, reply[7]), (NOERROR, 0));
     }
 }

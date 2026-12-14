@@ -334,3 +334,32 @@ async fn policy_refuses_inline_and_foreign_code() {
         );
     }
 }
+
+#[tokio::test]
+async fn restoring_a_backup_follows_the_rules_of_a_manual_change() {
+    let app = app();
+    let cookie = app.cookie("admin").await;
+    let origin = format!("http://{HOST}");
+    let auth = [("cookie", cookie.as_str()), ("origin", origin.as_str())];
+    app.state.firewall.block_ip("203.0.113.9").unwrap();
+    app.state
+        .database
+        .save_blocked_ip("203.0.113.9", "ips")
+        .unwrap();
+
+    let mut data = serde_json::json!({
+        "version": "1.0.0", "timestamp": 0, "database": null, "blocklist": null,
+        "custom_rules": [],
+        "blocked_ips": [PEER, "2001:DB8::1"],
+        "trusted_ips": [["203.0.113.9", "mine"]],
+    });
+    data["config"] = serde_json::to_value(app.state.backup.get_config()).unwrap();
+    let r = app
+        .send("POST", "/api/v1/backups/restore", &auth, &data.to_string())
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Not the address of who asked, not the trusted one, and in the usual form.
+    assert_eq!(app.state.firewall.get_blocked_ips(), ["2001:db8::1"]);
+    assert_eq!(app.state.backup_content().blocked_ips, ["2001:db8::1"]);
+}

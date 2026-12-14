@@ -61,12 +61,12 @@ impl DnsRewriteManager {
             .is_some()
     }
 
-    pub fn lookup(&self, domain: &str) -> Option<IpAddr> {
+    pub fn lookup(&self, domain: &str) -> Option<LocalDnsRecord> {
         self.records
             .read()
             .get(&domain.to_lowercase())
             .filter(|r| r.enabled)
-            .map(|r| r.ip)
+            .cloned()
     }
 
     pub fn get_record(&self, domain: &str) -> Option<LocalDnsRecord> {

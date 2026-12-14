@@ -229,13 +229,15 @@ impl FirewallManager {
         if self.protected.read().contains(&ip) {
             return Err("Este é o endereço deste servidor ou do roteador da rede".to_string());
         }
+        // Taken before looking at the trusted list: trust given while this call
+        // waits for its turn must still count.
+        let _guard = self.change.lock();
         if self.trusted.read().contains(&ip) {
             return Err("Este IP está na lista de confiáveis".to_string());
         }
         if !self.is_enabled() {
             return Err("O firewall está inativo. Inicie o Sentinel com permissão de administrador e FIREWALL_ENABLED=true".to_string());
         }
-        let _guard = self.change.lock();
         if self.blocked_ips.read().contains(&ip) {
             return Ok(());
         }
@@ -271,8 +273,10 @@ impl FirewallManager {
             .collect()
     }
 
+    /// Waits for a block in progress: from async code, use `spawn_blocking`.
     pub fn set_trusted(&self, ip: &str, trusted: bool) {
         if let Ok(ip) = parse_ip(ip) {
+            let _guard = self.change.lock();
             if trusted {
                 self.trusted.write().insert(ip);
             } else {

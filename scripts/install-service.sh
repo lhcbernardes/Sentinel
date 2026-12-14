@@ -97,8 +97,20 @@ systemctl daemon-reload
 systemctl enable sentinel
 systemctl restart sentinel
 
+# O painel pode estar em outra porta ou preso a um endereço só.
+LISTEN=$(sed -n 's/^LISTEN_ADDR=//p' "$CONF" | tail -n 1 | tr -d "\"' \r")
+LISTEN=${LISTEN:-0.0.0.0:8080}
+PORT=${LISTEN##*:}
+HOST=${LISTEN%:*}
+PANEL=$HOST
+case "$HOST" in
+    0.0.0.0 | "[::]")
+        [ "$HOST" = 0.0.0.0 ] && HOST=127.0.0.1 || HOST="[::1]"
+        PANEL=$(ip -4 -o addr show "$IFACE" | awk '{sub("/.*","",$4); print $4; exit}')
+        ;;
+esac
 for _ in $(seq 10); do
-    curl -fsS -o /dev/null http://127.0.0.1:8080/api/v1/health 2>/dev/null && ok=1 && break
+    curl -fsS -o /dev/null "http://$HOST:$PORT/api/v1/health" 2>/dev/null && ok=1 && break
     sleep 1
 done
 if [ -z "${ok:-}" ]; then
@@ -117,6 +129,6 @@ if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active' 
     done
     echo "ufw: liberei só para $NET as portas do Sentinel:" $PORTS
 fi
-echo "Pronto. Painel: http://$(ip -4 -o addr show "$IFACE" | awk '{sub("/.*","",$4); print $4; exit}'):8080"
+echo "Pronto. Painel: http://$PANEL:$PORT"
 [ -f "$DATA/senha-inicial-admin.txt" ] && echo "Usuário admin, senha em: sudo cat $DATA/senha-inicial-admin.txt"
 exit 0

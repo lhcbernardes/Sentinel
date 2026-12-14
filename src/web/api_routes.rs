@@ -17,7 +17,7 @@ use crate::web::api::{
     StatusResponse, TrafficStatsResponse,
 };
 use crate::web::auth::{client_ip, extract_token, require_admin, require_auth, session_cookie};
-use crate::web::security_routes::{blocking, fail};
+use crate::web::security_routes::{blocking, fail, normalize};
 
 #[derive(Debug, Deserialize)]
 pub struct PaginationParams {
@@ -1672,26 +1672,36 @@ async fn api_backup_download(
 }
 
 /// Brings back what the backup holds, through the same checks as a manual
-/// change. Returns how many entries were refused.
-fn apply_backup(state: &AppState, data: crate::backup::BackupData) -> Result<usize, String> {
+/// change. `client` is who asked: that address is never blocked. Returns how
+/// many entries were refused.
+fn apply_backup(
+    state: &AppState,
+    data: crate::backup::BackupData,
+    client: std::net::IpAddr,
+) -> Result<usize, String> {
+    let client = client.to_string();
     state.backup.configure(data.config)?;
     state.persist("backup", &state.backup.get_config());
     let mut refused = 0;
     for (ip, reason) in data.trusted_ips {
-        match ip.parse::<std::net::IpAddr>() {
+        match normalize(&ip) {
             Ok(ip) => {
-                let ip = ip.to_canonical().to_string();
                 let reason: String = reason.chars().take(120).collect();
                 state.database.add_trusted_ip(&ip, &reason)?;
                 state.firewall.set_trusted(&ip, true);
+                state.firewall.unblock_ip(&ip)?;
+                state.database.remove_blocked_ip(&ip)?;
             }
             Err(_) => refused += 1,
         }
     }
     for ip in data.blocked_ips {
-        match state.firewall.block_ip(&ip) {
-            Ok(()) => state.database.save_blocked_ip(ip.trim(), "backup")?,
-            Err(_) => refused += 1,
+        let blocked = normalize(&ip)
+            .ok()
+            .filter(|ip| *ip != client && state.firewall.block_ip(ip).is_ok());
+        match blocked {
+            Some(ip) => state.database.save_blocked_ip(&ip, "backup")?,
+            None => refused += 1,
         }
     }
     for domain in data.blocklist.unwrap_or_default() {
@@ -1817,6 +1827,7 @@ async fn api_dns_rewrite_delete(
 
 async fn api_backup_restore_specific(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -1824,9 +1835,10 @@ async fn api_backup_restore_specific(
         return resp.into_response();
     }
 
+    let client = client_ip(peer, &headers);
     let restored = blocking(move || {
         let data = state.backup.restore_backup(&id)?;
-        apply_backup(&state, data)
+        apply_backup(&state, data, client)
     })
     .await;
     restore_reply(restored)
@@ -1843,6 +1855,7 @@ fn restore_reply(result: Result<usize, String>) -> Response {
 
 async fn api_backup_restore_upload(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(data): Json<crate::backup::BackupData>,
 ) -> impl IntoResponse {
@@ -1850,7 +1863,8 @@ async fn api_backup_restore_upload(
         return resp.into_response();
     }
 
-    restore_reply(blocking(move || apply_backup(&state, data)).await)
+    let client = client_ip(peer, &headers);
+    restore_reply(blocking(move || apply_backup(&state, data, client)).await)
 }
 
 // ─── request structs ──────────────────────────────────────────────────────────

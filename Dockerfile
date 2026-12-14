@@ -31,5 +31,7 @@ WORKDIR /app
 ENV DB_PATH=/app/data/sentinel.db
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-    CMD curl -fsS http://127.0.0.1:8080/api/v1/health || exit 1
+    CMD a="${LISTEN_ADDR:-0.0.0.0:8080}"; h="${a%:*}"; \
+        case "$h" in 0.0.0.0) h=127.0.0.1 ;; "[::]") h="[::1]" ;; esac; \
+        curl -fsS "http://$h:${a##*:}/api/v1/health" || exit 1
 ENTRYPOINT ["/usr/local/bin/sentinel-rs"]

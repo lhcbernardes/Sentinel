@@ -59,7 +59,7 @@ pub async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(e.to_string()))
 }
 
-fn normalize(ip: &str) -> Result<String, String> {
+pub fn normalize(ip: &str) -> Result<String, String> {
     ip.trim()
         .parse::<IpAddr>()
         .map(|ip| ip.to_canonical().to_string())
@@ -168,9 +168,16 @@ async fn trusted_remove(State(state): S, headers: HeaderMap, Path(ip): Path<Stri
         Err(e) => return bad(e),
     };
     let (s, addr) = (state.clone(), ip.clone());
-    match blocking(move || s.database.remove_trusted_ip(&addr)).await {
+    let result = blocking(move || {
+        let removed = s.database.remove_trusted_ip(&addr)?;
+        if removed {
+            s.firewall.set_trusted(&addr, false);
+        }
+        Ok(removed)
+    })
+    .await;
+    match result {
         Ok(true) => {
-            state.firewall.set_trusted(&ip, false);
             state
                 .logs
                 .info("ips", &format!("{} removed the trust in {ip}", user.sub));

@@ -1,5 +1,5 @@
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -239,6 +239,9 @@ impl std::fmt::Display for LoginError {
 
 pub struct AuthManager {
     users: RwLock<HashMap<String, User>>,
+    /// Uma mudança de usuário por vez: quem lê, decide e grava segura esta
+    /// trava, para não gravar por cima de outra mudança.
+    user_changes: Mutex<()>,
     /// Mapa de tokens ativos: token → claims.
     /// Usado para implementar logout real (revogação de token).
     sessions: RwLock<HashMap<String, JwtPayload>>,
@@ -291,6 +294,7 @@ impl AuthManager {
 
         let auth = Self {
             users: RwLock::new(users),
+            user_changes: Mutex::new(()),
             sessions: RwLock::new(HashMap::new()),
             login_attempts: RwLock::new(HashMap::new()),
             jwt_secret: get_jwt_secret(),
@@ -566,9 +570,14 @@ impl AuthManager {
         if self.users.read().contains_key(&username) {
             return Ok(false);
         }
+        let password_hash = hash_password(&password)?;
+        let _change = self.user_changes.lock();
+        if self.users.read().contains_key(&username) {
+            return Ok(false);
+        }
         self.store_user(User {
             username,
-            password_hash: hash_password(&password)?,
+            password_hash,
             role,
             created_at: now_secs() as i64,
         })?;
@@ -610,10 +619,17 @@ impl AuthManager {
     /// Troca a senha e encerra todas as sessões abertas do usuário.
     pub fn change_password(&self, username: &str, new_password: &str) -> Result<bool, String> {
         validate_password(new_password)?;
+        if !self.users.read().contains_key(username) {
+            return Ok(false);
+        }
+        let password_hash = hash_password(new_password)?;
+        // O cálculo demora: só agora se lê o usuário, que pode ter mudado de
+        // papel ou sido removido nesse meio.
+        let _change = self.user_changes.lock();
         let Some(mut user) = self.users.read().get(username).cloned() else {
             return Ok(false);
         };
-        user.password_hash = hash_password(new_password)?;
+        user.password_hash = password_hash;
         self.store_user(user)?;
         self.revoke_sessions(username);
         if username == "admin" {
@@ -632,6 +648,7 @@ impl AuthManager {
 
     /// Muda o papel do usuário e encerra as sessões dele.
     pub fn set_role(&self, username: &str, role: UserRole) -> Result<bool, String> {
+        let _change = self.user_changes.lock();
         let Some(mut user) = self.users.read().get(username).cloned() else {
             return Ok(false);
         };
@@ -645,6 +662,7 @@ impl AuthManager {
     }
 
     pub fn delete_user(&self, username: &str) -> Result<bool, String> {
+        let _change = self.user_changes.lock();
         if !self.users.read().contains_key(username) {
             return Ok(false);
         }

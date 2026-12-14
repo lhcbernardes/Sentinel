@@ -229,7 +229,14 @@ impl AppState {
     pub fn backup_content(&self) -> crate::backup::BackupContent {
         crate::backup::BackupContent {
             custom_domains: self.blocklist.custom_blocks(),
-            blocked_ips: self.firewall.get_blocked_ips(),
+            // From the database: the firewall's own list is empty while it is inactive.
+            blocked_ips: self
+                .database
+                .blocked_ips()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.ip)
+                .collect(),
             trusted_ips: self
                 .database
                 .trusted_ips()

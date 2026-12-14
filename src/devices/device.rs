@@ -71,9 +71,24 @@ impl Device {
 
         // Traffic from the internet carries the router's MAC, so a public
         // address never belongs to the device itself.
-        if self.ip_address.is_none() && !ip.is_unspecified() && !crate::honeypot::is_public(ip) {
+        if ip.is_unspecified() || crate::honeypot::is_public(ip) {
+            return;
+        }
+        // The address changes with DHCP, so the latest one wins, unless it says
+        // less than the one already known.
+        let current = self.ip_address.as_ref().and_then(|s| s.parse().ok());
+        if current != Some(ip) && current.is_none_or(|c| address_rank(ip) >= address_rank(c)) {
             self.ip_address = Some(ip.to_string());
         }
+    }
+}
+
+/// IPv4 is what people recognise; link-local addresses come last.
+fn address_rank(ip: std::net::IpAddr) -> u8 {
+    match ip {
+        std::net::IpAddr::V4(v4) if !v4.is_link_local() => 2,
+        std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) != 0xfe80 => 1,
+        _ => 0,
     }
 }
 
@@ -87,6 +102,34 @@ mod tests {
         assert_eq!(device.mac_address, "00:11:22:33:44:55");
         assert_eq!(device.risk_level, RiskLevel::Low);
         assert!(device.ip_address.is_none());
+    }
+
+    #[test]
+    fn address_follows_dhcp_and_prefers_ipv4() {
+        let mut device = Device::new("00:11:22:33:44:55".to_string());
+        for (seen, shown) in [
+            ("fe80::1", "fe80::1"),
+            ("192.168.0.12", "192.168.0.12"),
+            ("fe80::1", "192.168.0.12"),
+            ("8.8.8.8", "192.168.0.12"),
+            ("192.168.0.40", "192.168.0.40"),
+        ] {
+            let ip = seen.parse().unwrap();
+            let packet = crate::sniffer::PacketInfo {
+                timestamp: 1,
+                src_ip: ip,
+                dst_ip: ip,
+                src_port: None,
+                dst_port: None,
+                protocol: crate::sniffer::packet::Protocol::Udp,
+                size: 60,
+                src_mac: None,
+                dst_mac: None,
+                opens_connection: false,
+            };
+            device.update(&packet, ip);
+            assert_eq!(device.ip_address.as_deref(), Some(shown), "{seen}");
+        }
     }
 
     #[test]
