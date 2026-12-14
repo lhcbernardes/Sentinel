@@ -33,3 +33,7 @@ backups/
 
 # Docker
 *.tar
+# Design work files (the surface contract in .impeccable/surfaces stays)
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/

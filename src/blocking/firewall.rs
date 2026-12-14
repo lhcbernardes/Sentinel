@@ -1,300 +1,308 @@
-use crossbeam_channel::{bounded, Sender};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
-use std::env;
+use std::net::IpAddr;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 
 use crate::blocking::blocklist::Blocklist;
 use crate::blocking::geoip::GeoIPService;
-use bloomfilter::Bloom;
 
-fn validate_ip(ip: &str) -> Result<String, String> {
-    let ip = ip.trim();
-    ip.parse::<std::net::IpAddr>()
-        .map(|addr| addr.to_string())
-        .map_err(|_| format!("Endereço IP inválido: '{}'", ip))
-}
+/// Table name used by pf. `com.apple/*` is the anchor wildcard that the stock
+/// macOS ruleset already evaluates, so the system configuration is not edited.
+const PF_ANCHOR: &str = "com.apple/sentinel";
+const PF_TABLE: &str = "sentinel_blocked";
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirewallBackend {
     Iptables,
     Pf,
-    None,
+    /// Keeps the list without touching the system (tests, demos, development).
+    Simulated,
 }
 
-enum FirewallCommand {
-    Block { ip: String },
-    Unblock { ip: String },
-    Shutdown,
+impl FirewallBackend {
+    fn detect() -> Self {
+        if std::env::var("FIREWALL_BACKEND").is_ok_and(|v| v == "simulated") {
+            return Self::Simulated;
+        }
+        match std::env::consts::OS {
+            "linux" => Self::Iptables,
+            "macos" => Self::Pf,
+            _ => Self::Simulated,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Iptables => "iptables",
+            Self::Pf => "pf",
+            Self::Simulated => "simulated",
+        }
+    }
 }
 
 pub struct FirewallManager {
-    #[allow(dead_code)]
     blocklist: Arc<Blocklist>,
-    blocked_ips: RwLock<HashSet<String>>,
+    blocked_ips: RwLock<HashSet<IpAddr>>,
+    trusted: RwLock<HashSet<IpAddr>>,
+    /// Addresses of this machine and its gateway: blocking them cuts the network.
+    protected: RwLock<HashSet<IpAddr>>,
     chain_name: String,
     enabled: RwLock<bool>,
-    backend: RwLock<FirewallBackend>,
-    cmd_tx: Sender<FirewallCommand>,
-    shutdown: Arc<AtomicBool>,
-    bloom_filter: RwLock<Bloom<String>>,
+    backend: FirewallBackend,
+    /// One rule change at a time, so the list and the system never diverge.
+    change: Mutex<()>,
     geoip: Arc<GeoIPService>,
     blocked_countries: Arc<RwLock<HashSet<String>>>,
 }
 
+fn parse_ip(ip: &str) -> Result<IpAddr, String> {
+    ip.trim()
+        .parse::<IpAddr>()
+        .map(|a| a.to_canonical())
+        .map_err(|_| format!("Endereço IP inválido: '{}'", ip.trim()))
+}
+
+fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Não foi possível executar {program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "{program} falhou: {}",
+        stderr.lines().next().unwrap_or("sem detalhes")
+    ))
+}
+
+fn iptables_for(ip: IpAddr) -> &'static str {
+    if ip.is_ipv6() {
+        "ip6tables"
+    } else {
+        "iptables"
+    }
+}
+
+/// `action` is `-A`, `-D` or `-C`. Adding and removing must describe exactly
+/// the same rule, otherwise iptables does not find it and the block stays.
+fn rule_args<'a>(action: &'a str, chain: &'a str, ip: &'a str) -> [&'a str; 12] {
+    [
+        "-w",
+        "2",
+        action,
+        chain,
+        "-s",
+        ip,
+        "-m",
+        "comment",
+        "--comment",
+        "sentinel",
+        "-j",
+        "DROP",
+    ]
+}
+
 impl FirewallManager {
     pub fn new(blocklist: Arc<Blocklist>, chain_name: &str) -> Self {
-        let backend = Self::detect_backend();
-        let (cmd_tx, cmd_rx) = bounded(1000);
-        let shutdown = Arc::new(AtomicBool::new(false));
+        Self::with_backend(blocklist, chain_name, FirewallBackend::detect())
+    }
 
-        let chain_name_owned = chain_name.to_string();
-        let backend_clone = backend.clone();
-        let blocklist_clone = blocklist.clone();
-        let shutdown_clone = shutdown.clone();
+    /// Active manager that never touches the operating system.
+    pub fn simulated(blocklist: Arc<Blocklist>) -> Self {
+        let fw = Self::with_backend(blocklist, "SENTINEL-RS", FirewallBackend::Simulated);
+        *fw.enabled.write() = true;
+        fw
+    }
 
-        thread::spawn(move || {
-            Self::worker_loop(
-                cmd_rx,
-                chain_name_owned,
-                backend_clone,
-                blocklist_clone,
-                shutdown_clone,
-            );
-        });
-
+    fn with_backend(blocklist: Arc<Blocklist>, chain_name: &str, backend: FirewallBackend) -> Self {
         Self {
             blocklist,
             blocked_ips: RwLock::new(HashSet::new()),
+            trusted: RwLock::new(HashSet::new()),
+            protected: RwLock::new(HashSet::new()),
             chain_name: chain_name.to_string(),
             enabled: RwLock::new(false),
-            backend: RwLock::new(backend),
-            cmd_tx,
-            shutdown,
-            bloom_filter: RwLock::new(Bloom::new_for_fp_rate(100000, 0.01)),
+            backend,
+            change: Mutex::new(()),
             geoip: Arc::new(GeoIPService::new()),
             blocked_countries: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
-    fn worker_loop(
-        cmd_rx: crossbeam_channel::Receiver<FirewallCommand>,
-        chain_name: String,
-        backend: FirewallBackend,
-        blocklist: Arc<Blocklist>,
-        shutdown: Arc<AtomicBool>,
-    ) {
-        loop {
-            match cmd_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(FirewallCommand::Block { ip }) => {
-                    if !Self::execute_block(&chain_name, &backend, &ip) {
-                        tracing::warn!("Failed to block IP: {}", ip);
-                    } else {
-                        blocklist.add_attacker(ip.clone());
-                        tracing::info!("Blocked IP: {}", ip);
-                    }
-                }
-                Ok(FirewallCommand::Unblock { ip }) => {
-                    Self::execute_unblock(&chain_name, &backend, &ip);
-                    tracing::info!("Unblocked IP: {}", ip);
-                }
-                Ok(FirewallCommand::Shutdown) => break,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        tracing::info!("Firewall worker thread stopped");
-    }
-
-    fn execute_block(chain_name: &str, backend: &FirewallBackend, ip: &str) -> bool {
-        match backend {
-            FirewallBackend::Iptables => Command::new("iptables")
-                .args([
-                    "-A",
-                    chain_name,
-                    "-s",
-                    ip,
-                    "-j",
-                    "DROP",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    "Sentinel-RS blocked",
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false),
-            FirewallBackend::Pf => Command::new("pfctl")
-                .args(["-k", "from", ip, "-k", "all"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false),
-            FirewallBackend::None => {
-                tracing::info!("Blocking {} (simulation only)", ip);
-                true
-            }
-        }
-    }
-
-    fn execute_unblock(chain_name: &str, backend: &FirewallBackend, ip: &str) {
-        match backend {
+    pub fn init(&self) -> Result<(), String> {
+        *self.protected.write() = local_addresses();
+        match self.backend {
             FirewallBackend::Iptables => {
-                let _ = Command::new("iptables")
-                    .args(["-D", chain_name, "-s", ip, "-j", "DROP"])
-                    .output();
+                self.init_iptables("iptables")?;
+                // Hosts without IPv6 support have no usable ip6tables.
+                if let Err(e) = self.init_iptables("ip6tables") {
+                    tracing::warn!("IPv6 blocking unavailable: {e}");
+                }
             }
             FirewallBackend::Pf => {
-                tracing::info!("Unblocked {} (pf - removed from tracking)", ip);
+                // Enabling pf is the administrator's call, so only check it.
+                run("pfctl", &["-s", "info"])?;
+                self.pf_load()?;
             }
-            FirewallBackend::None => {}
+            FirewallBackend::Simulated => {
+                tracing::warn!("Firewall in simulated mode: no address is really blocked");
+            }
+        }
+        *self.enabled.write() = true;
+        Ok(())
+    }
+
+    fn init_iptables(&self, program: &str) -> Result<(), String> {
+        let chain = self.chain_name.as_str();
+        if run(program, &["-w", "2", "-n", "-L", chain]).is_ok() {
+            run(program, &["-w", "2", "-F", chain])?;
+        } else {
+            run(program, &["-w", "2", "-N", chain])?;
+        }
+        // INPUT covers this machine, FORWARD covers the ones behind it.
+        for hook in ["INPUT", "FORWARD"] {
+            if run(program, &["-w", "2", "-C", hook, "-j", chain]).is_err() {
+                run(program, &["-w", "2", "-I", hook, "-j", chain])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pf_load(&self) -> Result<(), String> {
+        use std::io::Write;
+        let mut child = Command::new("pfctl")
+            .args(["-a", PF_ANCHOR, "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Não foi possível executar pfctl: {e}"))?;
+        let rules = format!("table <{PF_TABLE}> persist\nblock drop quick from <{PF_TABLE}>\n");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(rules.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        match child.wait() {
+            Ok(s) if s.success() => Ok(()),
+            _ => Err("pfctl não carregou as regras (precisa de root)".to_string()),
         }
     }
 
-    fn detect_backend() -> FirewallBackend {
-        match env::consts::OS {
-            "linux" => FirewallBackend::Iptables,
-            "macos" => FirewallBackend::Pf,
-            _ => FirewallBackend::None,
-        }
-    }
-
-    pub fn init(&self) -> Result<(), String> {
-        let backend = self.backend.read().clone();
-
-        match backend {
-            FirewallBackend::Iptables => self.init_iptables(),
-            FirewallBackend::Pf => self.init_pf(),
-            FirewallBackend::None => {
-                *self.enabled.write() = true;
-                tracing::info!("Firewall disabled (unsupported platform)");
+    fn apply(&self, ip: IpAddr, block: bool) -> Result<(), String> {
+        let addr = ip.to_string();
+        match self.backend {
+            FirewallBackend::Iptables => {
+                let action = if block { "-A" } else { "-D" };
+                run(
+                    iptables_for(ip),
+                    &rule_args(action, &self.chain_name, &addr),
+                )
+            }
+            FirewallBackend::Pf => {
+                let verb = if block { "add" } else { "delete" };
+                run(
+                    "pfctl",
+                    &["-a", PF_ANCHOR, "-t", PF_TABLE, "-T", verb, &addr],
+                )?;
+                if block {
+                    // Connections already open survive a new rule; drop them too.
+                    let _ = run("pfctl", &["-k", &addr]);
+                }
                 Ok(())
             }
+            FirewallBackend::Simulated => Ok(()),
         }
     }
 
-    fn init_iptables(&self) -> Result<(), String> {
-        let chain = &self.chain_name;
-
-        let check = Command::new("iptables").args(["-L", chain, "-n"]).output();
-
-        match check {
-            Ok(output) if output.status.success() => {
-                let _ = Command::new("iptables").args(["-F", chain]).output();
-            }
-            _ => {
-                let output = Command::new("iptables")
-                    .args(["-N", chain])
-                    .output()
-                    .map_err(|e| format!("Failed to create iptables chain: {}", e))?;
-
-                if !output.status.success() {
-                    return Err("Failed to create iptables chain (need root?)".to_string());
-                }
-            }
-        }
-
-        let _ = Command::new("iptables")
-            .args(["-I", "INPUT", "-j", chain])
-            .output();
-
-        *self.enabled.write() = true;
-        tracing::info!(
-            "Firewall manager initialized with iptables chain: {}",
-            chain
-        );
-
-        Ok(())
-    }
-
-    fn init_pf(&self) -> Result<(), String> {
-        let _chain = &self.chain_name;
-
-        let status = Command::new("pfctl").args(["-s", "all"]).output();
-
-        if status.is_err() {
-            return Err("pfctl not available".to_string());
-        }
-
-        *self.enabled.write() = true;
-        tracing::info!("Firewall manager initialized with pf (macOS)");
-
-        Ok(())
-    }
-
+    /// Blocks an address. Returns only after the system accepted the rule, so
+    /// an `Ok` means the address really is blocked. Runs external commands:
+    /// call it through `spawn_blocking` from async code.
     pub fn block_ip(&self, ip: &str) -> Result<(), String> {
-        let validated_ip = validate_ip(ip)?;
-
-        {
-            let mut blocked = self.blocked_ips.write();
-            if blocked.contains(&validated_ip) {
-                return Ok(());
-            }
-            blocked.insert(validated_ip.clone());
-            
-            // Update bloom filter
-            self.bloom_filter.write().set(&validated_ip);
+        let ip = parse_ip(ip)?;
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return Err("Este endereço não pode ser bloqueado".to_string());
         }
-
-        let _ = self
-            .cmd_tx
-            .try_send(FirewallCommand::Block { ip: validated_ip });
-
+        if self.protected.read().contains(&ip) {
+            return Err("Este é o endereço deste servidor ou do roteador da rede".to_string());
+        }
+        if self.trusted.read().contains(&ip) {
+            return Err("Este IP está na lista de confiáveis".to_string());
+        }
+        if !self.is_enabled() {
+            return Err("O firewall está inativo. Inicie o Sentinel com permissão de administrador e FIREWALL_ENABLED=true".to_string());
+        }
+        let _guard = self.change.lock();
+        if self.blocked_ips.read().contains(&ip) {
+            return Ok(());
+        }
+        self.apply(ip, true)?;
+        self.blocked_ips.write().insert(ip);
+        self.blocklist.add_attacker(ip.to_string());
+        tracing::info!("Blocked IP: {ip}");
         Ok(())
-    }
-    
-    pub fn is_ip_blocked(&self, ip: &str) -> bool {
-        // Fast check using bloom filter
-        if !self.bloom_filter.read().check(&ip.to_string()) {
-            return false;
-        }
-        
-        // Potential positive, confirm with HashSet
-        self.blocked_ips.read().contains(ip)
     }
 
     pub fn unblock_ip(&self, ip: &str) -> Result<(), String> {
-        let validated_ip = validate_ip(ip)?;
-
-        {
-            let mut blocked = self.blocked_ips.write();
-            if !blocked.contains(&validated_ip) {
-                return Ok(());
-            }
-            blocked.remove(&validated_ip);
+        let ip = parse_ip(ip)?;
+        let _guard = self.change.lock();
+        if !self.blocked_ips.read().contains(&ip) {
+            return Ok(());
         }
-
-        let _ = self
-            .cmd_tx
-            .try_send(FirewallCommand::Unblock { ip: validated_ip });
-
+        self.apply(ip, false)?;
+        self.blocked_ips.write().remove(&ip);
+        self.blocklist.remove_attacker(&ip.to_string());
+        tracing::info!("Unblocked IP: {ip}");
         Ok(())
     }
 
-    pub fn block_port_scan(&self, ip: &str) -> Result<(), String> {
-        self.block_ip(ip)
+    pub fn is_ip_blocked(&self, ip: &str) -> bool {
+        parse_ip(ip).is_ok_and(|ip| self.blocked_ips.read().contains(&ip))
+    }
+
+    pub fn get_blocked_ips(&self) -> Vec<String> {
+        self.blocked_ips
+            .read()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn set_trusted(&self, ip: &str, trusted: bool) {
+        if let Ok(ip) = parse_ip(ip) {
+            if trusted {
+                self.trusted.write().insert(ip);
+            } else {
+                self.trusted.write().remove(&ip);
+            }
+        }
+    }
+
+    pub fn is_trusted(&self, ip: &str) -> bool {
+        parse_ip(ip).is_ok_and(|ip| {
+            self.trusted.read().contains(&ip) || self.protected.read().contains(&ip)
+        })
     }
 
     pub fn block_country(&self, country_code: &str) {
-        let mut blocked = self.blocked_countries.write();
-        blocked.insert(country_code.to_uppercase());
-        tracing::info!("Blocked country: {}", country_code);
+        self.blocked_countries
+            .write()
+            .insert(country_code.to_uppercase());
     }
 
     pub fn unblock_country(&self, country_code: &str) {
-        let mut blocked = self.blocked_countries.write();
-        blocked.remove(&country_code.to_uppercase());
-        tracing::info!("Unblocked country: {}", country_code);
+        self.blocked_countries
+            .write()
+            .remove(&country_code.to_uppercase());
     }
 
     pub fn is_country_blocked(&self, country_code: &str) -> bool {
-        self.blocked_countries.read().contains(&country_code.to_uppercase())
+        self.blocked_countries
+            .read()
+            .contains(&country_code.to_uppercase())
     }
 
     pub fn get_geoip(&self) -> Arc<GeoIPService> {
@@ -302,80 +310,89 @@ impl FirewallManager {
     }
 
     pub fn get_blocked_countries(&self) -> Vec<String> {
-        self.blocked_countries.read().iter().cloned().collect()
+        let mut list: Vec<_> = self.blocked_countries.read().iter().cloned().collect();
+        list.sort();
+        list
     }
 
     pub fn get_blocked_countries_set(&self) -> Arc<RwLock<HashSet<String>>> {
         self.blocked_countries.clone()
     }
 
-    pub fn get_blocked_ips(&self) -> Vec<String> {
-        self.blocked_ips.read().iter().cloned().collect()
-    }
-
     pub fn is_enabled(&self) -> bool {
         *self.enabled.read()
     }
 
-    pub fn enable(&self) {
-        *self.enabled.write() = true;
-    }
-
-    pub fn disable(&self) {
-        *self.enabled.write() = false;
-    }
-
     pub fn stats(&self) -> FirewallStats {
-        let backend = match self.backend.read().clone() {
-            FirewallBackend::Iptables => "iptables",
-            FirewallBackend::Pf => "pf",
-            FirewallBackend::None => "none",
-        };
-
         FirewallStats {
-            enabled: *self.enabled.read(),
+            enabled: self.is_enabled(),
             blocked_count: self.blocked_ips.read().len(),
             chain_name: self.chain_name.clone(),
-            backend: backend.to_string(),
+            backend: self.backend.as_str().to_string(),
         }
     }
 
-    fn cleanup_sync(&self) {
-        let backend = self.backend.read().clone();
-
-        match backend {
-            FirewallBackend::Iptables => {
-                let _ = Command::new("iptables")
-                    .args(["-D", "INPUT", "-j", &self.chain_name])
-                    .output();
-                let _ = Command::new("iptables")
-                    .args(["-F", &self.chain_name])
-                    .output();
-                let _ = Command::new("iptables")
-                    .args(["-X", &self.chain_name])
-                    .output();
-            }
-            FirewallBackend::Pf => {}
-            FirewallBackend::None => {}
-        }
-
-        *self.enabled.write() = false;
-    }
-
+    /// Removes every rule this process created. The list itself lives in the
+    /// database and is applied again on the next start.
     pub fn cleanup(&self) {
-        self.cleanup_sync();
-        self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(FirewallCommand::Shutdown);
-        tracing::info!("Firewall manager cleaned up");
+        if !std::mem::replace(&mut *self.enabled.write(), false) {
+            return;
+        }
+        let chain = self.chain_name.as_str();
+        match self.backend {
+            FirewallBackend::Iptables => {
+                for program in ["iptables", "ip6tables"] {
+                    for args in [
+                        &["-w", "2", "-D", "INPUT", "-j", chain][..],
+                        &["-w", "2", "-D", "FORWARD", "-j", chain],
+                        &["-w", "2", "-F", chain],
+                        &["-w", "2", "-X", chain],
+                    ] {
+                        let _ = run(program, args);
+                    }
+                }
+            }
+            FirewallBackend::Pf => {
+                let _ = run("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
+            }
+            FirewallBackend::Simulated => {}
+        }
+        tracing::info!("Firewall rules removed");
     }
 }
 
 impl Drop for FirewallManager {
     fn drop(&mut self) {
-        self.cleanup_sync();
-        self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(FirewallCommand::Shutdown);
+        self.cleanup();
     }
+}
+
+/// This machine's own addresses plus, on Linux, its default gateway.
+fn local_addresses() -> HashSet<IpAddr> {
+    let mut set: HashSet<IpAddr> = pcap::Device::list()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|d| d.addresses)
+        .map(|a| a.addr.to_canonical())
+        .collect();
+    if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
+        set.extend(default_gateways(&routes));
+    }
+    set
+}
+
+fn default_gateways(routes: &str) -> Vec<IpAddr> {
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            let (dest, gw) = (f.next()?, f.next()?);
+            // The kernel prints the address as a native-endian hex word.
+            let gw = u32::from_str_radix(gw, 16).ok().filter(|g| *g != 0)?;
+            (dest == "00000000").then(|| IpAddr::from(gw.to_ne_bytes()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -384,4 +401,74 @@ pub struct FirewallStats {
     pub blocked_count: usize,
     pub chain_name: String,
     pub backend: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fw() -> FirewallManager {
+        FirewallManager::simulated(Arc::new(Blocklist::new()))
+    }
+
+    #[test]
+    fn removing_describes_the_same_rule_as_adding() {
+        let add = rule_args("-A", "C", "203.0.113.1");
+        let del = rule_args("-D", "C", "203.0.113.1");
+        let differ: Vec<_> = add.iter().zip(&del).filter(|(a, b)| a != b).collect();
+        assert_eq!(differ, vec![(&"-A", &"-D")]);
+    }
+
+    #[test]
+    fn ipv6_uses_its_own_command() {
+        assert_eq!(iptables_for("2001:db8::1".parse().unwrap()), "ip6tables");
+        assert_eq!(iptables_for("203.0.113.1".parse().unwrap()), "iptables");
+    }
+
+    #[test]
+    fn refuses_addresses_that_would_cut_the_network() {
+        let fw = fw();
+        fw.protected.write().insert("192.168.0.1".parse().unwrap());
+        fw.set_trusted("203.0.113.7", true);
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "192.168.0.1",
+            "203.0.113.7",
+            "::ffff:127.0.0.1",
+            "1.2.3.4; reboot",
+            "-F",
+        ] {
+            assert!(fw.block_ip(ip).is_err(), "{ip}");
+        }
+        assert!(fw.get_blocked_ips().is_empty());
+    }
+
+    #[test]
+    fn block_then_unblock() {
+        let fw = fw();
+        fw.block_ip(" 203.0.113.1 ").unwrap();
+        assert!(fw.is_ip_blocked("203.0.113.1"));
+        fw.unblock_ip("203.0.113.1").unwrap();
+        assert!(!fw.is_ip_blocked("203.0.113.1"));
+    }
+
+    #[test]
+    fn inactive_firewall_reports_the_error() {
+        let fw = fw();
+        *fw.enabled.write() = false;
+        assert!(fw.block_ip("203.0.113.1").is_err());
+    }
+
+    #[test]
+    fn reads_the_gateway_from_the_route_table() {
+        let word = u32::from_ne_bytes([192, 168, 0, 1]);
+        let table = format!("Iface Destination Gateway Flags\neth0 00000000 {word:08X} 0003\neth0 0000A8C0 00000000 0001\n");
+        assert_eq!(
+            default_gateways(&table),
+            vec!["192.168.0.1".parse::<IpAddr>().unwrap()]
+        );
+    }
 }

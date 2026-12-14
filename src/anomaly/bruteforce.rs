@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const NUM_SHARDS: usize = 16;
 
@@ -14,8 +14,8 @@ pub struct BruteForceAlert {
 }
 
 struct Shard {
-    /// tracks attempts: (Source IP, Target Port) -> (Last Attempt Time, Count)
-    attempts: HashMap<(String, u16), (DateTime<Utc>, u32)>,
+    /// tracks attempts: (source, target, port) -> (Last Attempt Time, Count)
+    attempts: HashMap<(String, String, u16), (DateTime<Utc>, u32)>,
     threshold: u32,
     window_secs: i64,
 }
@@ -29,9 +29,14 @@ impl Shard {
         }
     }
 
-    fn check(&mut self, source_ip: &str, target_port: u16) -> Option<BruteForceAlert> {
+    fn check(
+        &mut self,
+        source_ip: &str,
+        target_ip: &str,
+        target_port: u16,
+    ) -> Option<BruteForceAlert> {
         let now = Utc::now();
-        let key = (source_ip.to_string(), target_port);
+        let key = (source_ip.to_string(), target_ip.to_string(), target_port);
         let entry = self.attempts.entry(key).or_insert((now, 0));
 
         if (now - entry.0).num_seconds() > self.window_secs {
@@ -44,7 +49,7 @@ impl Shard {
         if entry.1 >= self.threshold {
             let count = entry.1;
             entry.1 = 0; // Reset
-            
+
             Some(BruteForceAlert {
                 source_ip: source_ip.to_string(),
                 target_port,
@@ -59,9 +64,8 @@ impl Shard {
     fn cleanup(&mut self) {
         let now = Utc::now();
         let window_secs = self.window_secs;
-        self.attempts.retain(|_, (last_time, _)| {
-            (now - *last_time).num_seconds() < window_secs * 2
-        });
+        self.attempts
+            .retain(|_, (last_time, _)| (now - *last_time).num_seconds() < window_secs * 2);
     }
 }
 
@@ -81,15 +85,23 @@ impl BruteForceDetector {
             % NUM_SHARDS
     }
 
-    pub fn check(&self, source_ip: &str, target_port: u16) -> Option<BruteForceAlert> {
-        // Broaden sensitive ports detection range
+    /// Call once per new connection. Only services where each connection is a
+    /// sign-in: opening a site many times says nothing about passwords.
+    pub fn check(
+        &self,
+        source_ip: &str,
+        target_ip: &str,
+        target_port: u16,
+    ) -> Option<BruteForceAlert> {
         match target_port {
-             21 | 22 | 23 | 3389 | 5900 | 80 | 443 | 8080 | 8443 => (),
+            21 | 22 | 23 | 445 | 3389 | 5900 => (),
             _ => return None,
         }
 
         let shard_idx = Self::get_shard_index(source_ip);
-        self.shards[shard_idx].write().check(source_ip, target_port)
+        self.shards[shard_idx]
+            .write()
+            .check(source_ip, target_ip, target_port)
     }
 
     pub fn cleanup(&self) {

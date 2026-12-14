@@ -10,7 +10,8 @@ target/
 *.swp
 *.swo
 *~
-data/*.db
-data/*.db-journal
-data/*.db-shm
-data/*.db-wal
+data/
+.env
+.env.*
+backups/
+.impeccable/

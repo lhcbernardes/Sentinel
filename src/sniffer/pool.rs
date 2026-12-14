@@ -17,6 +17,7 @@ pub struct PacketInfoReusable {
     pub dst_mac: [u8; 6],
     pub has_src_mac: bool,
     pub has_dst_mac: bool,
+    pub opens_connection: bool,
 }
 
 pub struct PacketPool {
@@ -47,6 +48,12 @@ impl PacketInfoReusable {
         self.timestamp = timestamp;
         self.size = size;
         self.protocol = protocol;
+        // Entries are reused: nothing of the previous packet may remain.
+        self.src_port = None;
+        self.dst_port = None;
+        self.has_src_mac = false;
+        self.has_dst_mac = false;
+        self.opens_connection = false;
     }
 
     pub fn set_ipv4_src(&mut self, addr: [u8; 4]) {
@@ -87,7 +94,7 @@ pub struct PooledPacketInfo {
 
 impl PooledPacketInfo {
     pub fn new(pool: Arc<PacketPool>) -> Self {
-        let inner = pool.acquire().unwrap_or_else(|| PacketInfoReusable {
+        let inner = pool.acquire().unwrap_or(PacketInfoReusable {
             timestamp: 0,
             src_ip: [0; 16],
             src_ip_len: 0,
@@ -101,6 +108,7 @@ impl PooledPacketInfo {
             dst_mac: [0; 6],
             has_src_mac: false,
             has_dst_mac: false,
+            opens_connection: false,
         });
 
         Self { pool, inner }
@@ -141,6 +149,10 @@ impl PooledPacketInfo {
 
     pub fn set_protocol(&mut self, protocol: u8) {
         self.inner.protocol = protocol;
+    }
+
+    pub fn set_opens_connection(&mut self, opens: bool) {
+        self.inner.opens_connection = opens;
     }
 
     pub fn into_owned(self) -> crate::sniffer::PacketInfo {
@@ -220,6 +232,7 @@ impl PooledPacketInfo {
             size: self.inner.size,
             src_mac,
             dst_mac,
+            opens_connection: self.inner.opens_connection,
         }
     }
 }
@@ -242,6 +255,7 @@ impl Drop for PooledPacketInfo {
                 dst_mac: [0; 6],
                 has_src_mac: false,
                 has_dst_mac: false,
+                opens_connection: false,
             },
         ));
     }

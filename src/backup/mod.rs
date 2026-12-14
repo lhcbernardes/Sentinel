@@ -26,10 +26,6 @@ pub struct BackupMetadata {
     pub filename: String,
     pub timestamp: i64,
     pub size_bytes: u64,
-    pub checksum: String,
-    pub includes_db: bool,
-    pub includes_config: bool,
-    pub includes_blocklist: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +37,17 @@ pub struct BackupData {
     pub blocklist: Option<Vec<String>>,
     pub blocked_ips: Vec<String>,
     pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub trusted_ips: Vec<(String, String)>,
+}
+
+/// What goes into a backup besides its own configuration. Users, passwords
+/// and notification tokens stay out: a backup file is easy to misplace.
+#[derive(Debug, Clone, Default)]
+pub struct BackupContent {
+    pub custom_domains: Vec<String>,
+    pub blocked_ips: Vec<String>,
+    pub trusted_ips: Vec<(String, String)>,
 }
 
 pub struct BackupManager {
@@ -56,19 +63,39 @@ impl BackupManager {
         }
     }
 
-    pub fn configure(&self, config: BackupConfig) {
-        *self.config.write() = config;
+    /// The folder cannot be changed from the interface, otherwise anyone with
+    /// an administrator session could write and delete files elsewhere.
+    pub fn configure(&self, config: BackupConfig) -> Result<(), String> {
+        if !(1..=365).contains(&config.max_backups)
+            || !(1..=8760).contains(&config.backup_interval_hours)
+        {
+            return Err("Use de 1 a 365 cópias e um intervalo de 1 a 8760 horas".to_string());
+        }
+        let mut current = self.config.write();
+        *current = BackupConfig {
+            backup_path: current.backup_path.clone(),
+            ..config
+        };
+        Ok(())
+    }
+
+    /// Only names this module generates, so a request can never leave the folder.
+    pub fn file_path(&self, filename: &str) -> Result<PathBuf, String> {
+        let digits = filename
+            .strip_prefix("sentinel-backup-")
+            .and_then(|s| s.strip_suffix(".json"))
+            .unwrap_or("");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Nome de backup inválido".to_string());
+        }
+        Ok(PathBuf::from(&self.config.read().backup_path).join(filename))
     }
 
     pub fn get_config(&self) -> BackupConfig {
         self.config.read().clone()
     }
 
-    pub fn create_backup(
-        &self,
-        db_data: Option<Vec<u8>>,
-        blocklist: Option<Vec<String>>,
-    ) -> Result<BackupMetadata, String> {
+    pub fn create_backup(&self, content: BackupContent) -> Result<BackupMetadata, String> {
         let config = self.config.read().clone();
 
         let backup_dir = PathBuf::from(&config.backup_path);
@@ -79,16 +106,15 @@ impl BackupManager {
         let filename = format!("sentinel-backup-{}.json", timestamp);
         let filepath = backup_dir.join(&filename);
 
-        let includes_blocklist = blocklist.is_some();
-
         let backup_data = BackupData {
             version: "1.0.0".to_string(),
             timestamp,
             database: None,
             config: config.clone(),
-            blocklist,
-            blocked_ips: vec![],
+            blocklist: Some(content.custom_domains),
+            blocked_ips: content.blocked_ips,
             custom_rules: vec![],
+            trusted_ips: content.trusted_ips,
         };
 
         let json = serde_json::to_string_pretty(&backup_data)
@@ -98,11 +124,6 @@ impl BackupManager {
             .map_err(|e| format!("Failed to write backup file: {}", e))?;
 
         let size_bytes = json.len() as u64;
-        let hash = md5::compute(json.as_bytes());
-        let checksum = format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
-            hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]);
-
         // Clean old backups
         self.clean_old_backups()?;
 
@@ -112,16 +133,11 @@ impl BackupManager {
             filename,
             timestamp,
             size_bytes,
-            checksum,
-            includes_db: db_data.is_some(),
-            includes_config: true,
-            includes_blocklist,
         })
     }
 
     pub fn restore_backup(&self, filename: &str) -> Result<BackupData, String> {
-        let config = self.config.read().clone();
-        let filepath = PathBuf::from(&config.backup_path).join(filename);
+        let filepath = self.file_path(filename)?;
 
         let content = std::fs::read_to_string(&filepath)
             .map_err(|e| format!("Failed to read backup file: {}", e))?;
@@ -160,23 +176,10 @@ impl BackupManager {
                                 .and_then(|s| s.parse::<i64>().ok())
                                 .unwrap_or(0);
 
-                            let checksum = std::fs::read(&path)
-                                .map(|data| {
-                                    let hash = md5::compute(&data);
-                                    format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                                        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
-                                        hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15])
-                                })
-                                .unwrap_or_default();
-
                             backups.push(BackupMetadata {
                                 filename,
                                 timestamp,
                                 size_bytes: metadata.len(),
-                                checksum,
-                                includes_db: false,
-                                includes_config: true,
-                                includes_blocklist: false,
                             });
                         }
                     }
@@ -189,8 +192,7 @@ impl BackupManager {
     }
 
     pub fn delete_backup(&self, filename: &str) -> Result<(), String> {
-        let config = self.config.read().clone();
-        let filepath = PathBuf::from(&config.backup_path).join(filename);
+        let filepath = self.file_path(filename)?;
 
         std::fs::remove_file(&filepath).map_err(|e| format!("Failed to delete backup: {}", e))
     }
@@ -223,8 +225,14 @@ impl BackupManager {
             let hours_since = (chrono::Utc::now().timestamp() - last) / 3600;
             return hours_since >= config.backup_interval_hours as i64;
         }
-
-        true
+        // After a restart the newest file tells when the last one was made.
+        match self.list_backups().first() {
+            Some(newest) => {
+                *self.last_backup.write() = Some(newest.timestamp);
+                self.should_auto_backup()
+            }
+            None => true,
+        }
     }
 }
 
@@ -234,13 +242,33 @@ impl Default for BackupManager {
     }
 }
 
-// Simple MD5 for checksums
-mod md5 {
-    pub fn compute(data: &[u8]) -> [u8; 16] {
-        let mut hash = [0u8; 16];
-        for (i, byte) in data.iter().enumerate() {
-            hash[i % 16] ^= *byte;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_cannot_leave_the_backup_folder() {
+        let m = BackupManager::new();
+        for name in [
+            "../sentinel.db",
+            "sentinel-backup-../../etc/passwd.json",
+            "sentinel-backup-.json",
+            "/etc/passwd",
+            "",
+        ] {
+            assert!(m.file_path(name).is_err(), "{name}");
         }
-        hash
+        assert!(m.file_path("sentinel-backup-1700000000.json").is_ok());
+    }
+
+    #[test]
+    fn folder_is_not_configurable() {
+        let m = BackupManager::new();
+        m.configure(BackupConfig {
+            backup_path: "/etc".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(m.get_config().backup_path, "data/backups");
     }
 }

@@ -63,13 +63,16 @@ impl Device {
         }
     }
 
-    pub fn update(&mut self, packet: &crate::sniffer::PacketInfo) {
+    /// `ip` is the address on this device's side of the packet.
+    pub fn update(&mut self, packet: &crate::sniffer::PacketInfo, ip: std::net::IpAddr) {
         self.last_seen = packet.timestamp;
         self.packet_count += 1;
         self.total_bytes += packet.size as u64;
 
-        if self.ip_address.is_none() {
-            self.ip_address = Some(packet.src_ip.to_string());
+        // Traffic from the internet carries the router's MAC, so a public
+        // address never belongs to the device itself.
+        if self.ip_address.is_none() && !ip.is_unspecified() && !crate::honeypot::is_public(ip) {
+            self.ip_address = Some(ip.to_string());
         }
     }
 }

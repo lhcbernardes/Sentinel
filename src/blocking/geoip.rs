@@ -1,7 +1,7 @@
 use maxminddb::geoip2;
+use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::path::Path;
-use parking_lot::RwLock;
 use tracing::{info, warn};
 
 pub struct GeoIPService {
@@ -34,13 +34,9 @@ impl GeoIPService {
     pub fn lookup_country(&self, ip: IpAddr) -> Option<String> {
         let reader_guard = self.reader.read();
         let reader = reader_guard.as_ref()?;
-        
+
         match reader.lookup::<geoip2::Country>(ip) {
-            Ok(country) => {
-                country.country?
-                    .iso_code
-                    .map(|s| s.to_string())
-            }
+            Ok(country) => country.country?.iso_code.map(|s| s.to_string()),
             Err(_) => None,
         }
     }

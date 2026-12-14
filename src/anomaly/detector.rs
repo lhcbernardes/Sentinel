@@ -1,7 +1,7 @@
 use crate::anomaly::bruteforce::{BruteForceAlert, BruteForceDetector};
 use crate::anomaly::portscan::{PortScanAlert, PortScanDetector};
 use crate::blocking::geoip::GeoIPService;
-use crate::sniffer::packet::{PacketInfo, Protocol};
+use crate::sniffer::packet::PacketInfo;
 use chrono::Utc;
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -12,6 +12,15 @@ use tokio::sync::broadcast;
 use tracing::info;
 
 const MAX_ALERTS: usize = 100;
+
+/// Two alerts in the same millisecond must not overwrite each other.
+fn new_alert_id() -> String {
+    format!(
+        "{}-{:08x}",
+        Utc::now().timestamp_millis(),
+        rand::random::<u32>()
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
@@ -31,6 +40,7 @@ pub enum AlertType {
     BruteForce,
     SuspiciousTraffic,
     BlockedCountry,
+    Honeypot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -43,7 +53,7 @@ pub enum Severity {
 impl Alert {
     pub fn new_device(mac: String) -> Self {
         Self {
-            id: format!("alert-{}", Utc::now().timestamp_millis()),
+            id: new_alert_id(),
             timestamp: Utc::now().timestamp_millis(),
             alert_type: AlertType::NewDevice,
             source_ip: mac.clone(),
@@ -55,7 +65,7 @@ impl Alert {
 
     pub fn port_scan(alert: PortScanAlert) -> Self {
         Self {
-            id: format!("scan-{}", Utc::now().timestamp_millis()),
+            id: new_alert_id(),
             timestamp: Utc::now().timestamp_millis(),
             alert_type: AlertType::PortScan,
             source_ip: alert.source_ip.clone(),
@@ -67,10 +77,10 @@ impl Alert {
             severity: Severity::Warning,
         }
     }
-    
+
     pub fn brute_force(alert: BruteForceAlert) -> Self {
         Self {
-            id: format!("brute-{}", Utc::now().timestamp_millis()),
+            id: new_alert_id(),
             timestamp: Utc::now().timestamp_millis(),
             alert_type: AlertType::BruteForce,
             source_ip: alert.source_ip.clone(),
@@ -85,7 +95,7 @@ impl Alert {
 
     pub fn blocked_country(source_ip: String, country: String) -> Self {
         Self {
-            id: format!("geo-{}", Utc::now().timestamp_millis()),
+            id: new_alert_id(),
             timestamp: Utc::now().timestamp_millis(),
             alert_type: AlertType::BlockedCountry,
             source_ip: source_ip.clone(),
@@ -97,6 +107,27 @@ impl Alert {
             severity: Severity::Critical,
         }
     }
+
+    /// Someone touched a trap. Inside the network this usually means an
+    /// infected device, so it is always critical.
+    pub fn honeypot(source_ip: &str, port: u16, service: &str, known_threat: bool) -> Self {
+        let internal = source_ip
+            .parse()
+            .is_ok_and(|ip| !crate::honeypot::is_public(ip));
+        Self {
+            id: new_alert_id(),
+            timestamp: Utc::now().timestamp_millis(),
+            alert_type: AlertType::Honeypot,
+            source_ip: source_ip.to_string(),
+            target_ip: None,
+            message: format!("{source_ip} touched the {service} trap on port {port}"),
+            severity: if known_threat || internal {
+                Severity::Critical
+            } else {
+                Severity::Warning
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for AlertType {
@@ -106,6 +137,7 @@ impl std::fmt::Display for AlertType {
             AlertType::PortScan => write!(f, "Port Scan"),
             AlertType::BruteForce => write!(f, "Brute Force"),
             AlertType::BlockedCountry => write!(f, "Blocked Country"),
+            AlertType::Honeypot => write!(f, "Honeypot"),
             AlertType::SuspiciousTraffic => write!(f, "Suspicious Traffic"),
         }
     }
@@ -184,23 +216,31 @@ impl AnomalyDetector {
             }
         }
 
-        if packet.protocol == Protocol::Tcp {
+        if packet.opens_connection {
             if let Some(dst_port) = packet.dst_port {
                 let scan_alert = {
                     let detector = self.port_scan_detector.read();
-                    detector.check(&packet.src_ip.to_string(), dst_port, true)
+                    detector.check(
+                        &packet.src_ip.to_string(),
+                        &packet.dst_ip.to_string(),
+                        dst_port,
+                    )
                 };
 
                 if let Some(scan_alert) = scan_alert {
                     let alert = Alert::port_scan(scan_alert);
                     self.process_alert(alert);
                 }
-                
+
                 let bf_alert = {
                     let detector = self.brute_force_detector.write();
-                    detector.check(&packet.src_ip.to_string(), dst_port)
+                    detector.check(
+                        &packet.src_ip.to_string(),
+                        &packet.dst_ip.to_string(),
+                        dst_port,
+                    )
                 };
-                
+
                 if let Some(bf_alert) = bf_alert {
                     let alert = Alert::brute_force(bf_alert);
                     self.process_alert(alert);
@@ -208,7 +248,7 @@ impl AnomalyDetector {
             }
         }
     }
-    
+
     fn process_alert(&self, alert: Alert) {
         info!("{}", alert.message);
         let mut alerts = self.recent_alerts.write();
@@ -229,22 +269,33 @@ impl AnomalyDetector {
                     if let Some(country) = geoip.lookup_country(packet.src_ip) {
                         if let Some(blocked_set) = self.blocked_countries.read().as_ref() {
                             if blocked_set.read().contains(&country) {
-                                return Some(Alert::blocked_country(packet.src_ip.to_string(), country));
+                                return Some(Alert::blocked_country(
+                                    packet.src_ip.to_string(),
+                                    country,
+                                ));
                             }
                         }
                     }
                 }
 
-                if packet.protocol == Protocol::Tcp {
+                if packet.opens_connection {
                     if let Some(dst_port) = packet.dst_port {
                         // Check for Port Scans
-                        let scan_alert = self.port_scan_detector.read().check(&packet.src_ip.to_string(), dst_port, true);
+                        let scan_alert = self.port_scan_detector.read().check(
+                            &packet.src_ip.to_string(),
+                            &packet.dst_ip.to_string(),
+                            dst_port,
+                        );
                         if let Some(scan_alert) = scan_alert {
                             return Some(Alert::port_scan(scan_alert));
                         }
 
                         // Check for Brute Force
-                        let bf_alert = self.brute_force_detector.read().check(&packet.src_ip.to_string(), dst_port);
+                        let bf_alert = self.brute_force_detector.read().check(
+                            &packet.src_ip.to_string(),
+                            &packet.dst_ip.to_string(),
+                            dst_port,
+                        );
                         if let Some(bf_alert) = bf_alert {
                             return Some(Alert::brute_force(bf_alert));
                         }
@@ -282,5 +333,57 @@ impl AnomalyDetector {
 
     pub fn get_recent_alerts(&self) -> Vec<Alert> {
         self.recent_alerts.read().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sniffer::packet::Protocol;
+
+    fn packet(src: &str, dst: &str, port: u16, opens_connection: bool) -> PacketInfo {
+        PacketInfo {
+            timestamp: 0,
+            src_ip: src.parse().unwrap(),
+            dst_ip: dst.parse().unwrap(),
+            src_port: Some(443),
+            dst_port: Some(port),
+            protocol: Protocol::Tcp,
+            size: 60,
+            src_mac: None,
+            dst_mac: None,
+            opens_connection,
+        }
+    }
+
+    fn alerts(packets: impl Iterator<Item = PacketInfo>) -> Vec<AlertType> {
+        let detector = AnomalyDetector::new(broadcast::channel(16).0);
+        packets.for_each(|p| detector.analyze(&p));
+        let found = detector.get_recent_alerts();
+        found.into_iter().map(|a| a.alert_type).collect()
+    }
+
+    #[test]
+    fn ordinary_browsing_raises_nothing() {
+        let (pc, site) = ("192.168.0.2", "203.0.113.5");
+        // A site answering many connections, each on its own local port.
+        assert!(alerts((50_000..50_200).map(|p| packet(site, pc, p, false))).is_empty());
+        // Many connections to sites.
+        assert!(alerts((0..200).map(|_| packet(pc, site, 443, true))).is_empty());
+        // A long remote session.
+        assert!(alerts((0..500).map(|_| packet(pc, site, 22, false))).is_empty());
+    }
+
+    #[test]
+    fn scans_and_repeated_sign_ins_are_reported() {
+        let (a, b) = ("203.0.113.5", "192.168.0.2");
+        assert_eq!(
+            alerts((100..110).map(|p| packet(a, b, p, true))),
+            [AlertType::PortScan]
+        );
+        assert_eq!(
+            alerts((0..15).map(|_| packet(a, b, 22, true))),
+            [AlertType::BruteForce]
+        );
     }
 }

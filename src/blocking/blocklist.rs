@@ -1,10 +1,10 @@
+use ahash::RandomState;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use ahash::RandomState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockType {
@@ -286,12 +286,13 @@ impl Blocklist {
     fn parse_blocklist(content: &str) -> Vec<String> {
         let lines: Vec<&str> = content.lines().collect();
         let count = lines.len();
-        
+
         // Use parallel processing for large blocklists (>10k lines)
         if count > 10_000 {
             use rayon::prelude::*;
-            
-            lines.par_iter()
+
+            lines
+                .par_iter()
                 .filter_map(|line| {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
@@ -340,34 +341,29 @@ impl Blocklist {
         }
     }
 
+    /// A listed domain also covers its subdomains: whoever blocks
+    /// `example.com` does not expect `www.example.com` to get through.
     pub fn is_blocked(&self, domain: &str) -> bool {
-        let domain_lower = if domain.bytes().all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'-') {
-            domain.to_string()
-        } else {
-            domain.to_lowercase()
-        };
-
+        let domain = domain.trim_end_matches('.').to_lowercase();
         let sets = self.sets.read();
         let config = self.config.read();
-        
-        // Single lock acquisition for all checks
-        if config.block_trackers && sets.trackers.contains(&domain_lower) {
-            return true;
-        }
 
-        if config.block_malware && sets.malware.contains(&domain_lower) {
-            return true;
+        // Addresses have no parent: 1.2.3.4 is not "under" 3.4.
+        let parents = !domain.contains(':') && domain.parse::<std::net::Ipv4Addr>().is_err();
+        let mut name = domain.as_str();
+        loop {
+            if (config.block_trackers && sets.trackers.contains(name))
+                || (config.block_malware && sets.malware.contains(name))
+                || (config.block_attackers && sets.attackers.contains(name))
+                || sets.custom.contains(name)
+            {
+                return true;
+            }
+            match name.split_once('.') {
+                Some((_, parent)) if parents => name = parent,
+                _ => return false,
+            }
         }
-
-        if config.block_attackers && sets.attackers.contains(&domain_lower) {
-            return true;
-        }
-
-        if sets.custom.contains(&domain_lower) {
-            return true;
-        }
-
-        false
     }
 
     pub fn add_custom_block(&self, entry: String) {
@@ -380,9 +376,19 @@ impl Blocklist {
         sets.custom.remove(entry);
     }
 
+    pub fn custom_blocks(&self) -> Vec<String> {
+        let mut list: Vec<_> = self.sets.read().custom.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
     pub fn add_attacker(&self, entry: String) {
         let mut sets = self.sets.write();
         sets.attackers.insert(entry);
+    }
+
+    pub fn remove_attacker(&self, entry: &str) {
+        self.sets.write().attackers.remove(entry);
     }
 
     pub fn stats(&self) -> BlocklistStats {
@@ -453,5 +459,23 @@ impl Blocklist {
 impl Default for Blocklist {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod subdomain_tests {
+    use super::*;
+
+    #[test]
+    fn blocking_a_domain_covers_its_subdomains_only() {
+        let list = Blocklist::new();
+        list.add_custom_block("example.com".to_string());
+        list.add_custom_block("3.4".to_string());
+        for blocked in ["example.com", "www.example.com", "a.b.EXAMPLE.com."] {
+            assert!(list.is_blocked(blocked), "{blocked}");
+        }
+        for allowed in ["notexample.com", "example.com.br", "1.2.3.4"] {
+            assert!(!list.is_blocked(allowed), "{allowed}");
+        }
     }
 }

@@ -1,0 +1,351 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-14T17:39:38.658296+00:00",
+  "title": "Design System: Sentinel-RS",
+  "extensions": {
+    "colorMeta": {
+      "moss": {
+        "role": "primary",
+        "displayName": "Moss",
+        "canonical": "#16382d",
+        "tonalRamp": [
+          "#06100d",
+          "#0b1c16",
+          "#0f271f",
+          "#16382d",
+          "#506961",
+          "#7e918b",
+          "#adb9b5",
+          "#dce1df"
+        ]
+      },
+      "moss-raised": {
+        "role": "primary",
+        "displayName": "Moss Raised",
+        "canonical": "#24483c",
+        "tonalRamp": [
+          "#0a1512",
+          "#12241e",
+          "#19322a",
+          "#24483c",
+          "#5a756c",
+          "#869a93",
+          "#b2beba",
+          "#dee3e1"
+        ]
+      },
+      "moss-text": {
+        "role": "primary",
+        "displayName": "Moss Text",
+        "canonical": "#cfe0d3",
+        "tonalRamp": [
+          "#3e433f",
+          "#677069",
+          "#909c93",
+          "#cfe0d3",
+          "#dbe7de",
+          "#e4ede6",
+          "#eef4ef",
+          "#f7faf8"
+        ]
+      },
+      "lime": {
+        "role": "primary",
+        "displayName": "Lime",
+        "canonical": "#d9f06a",
+        "tonalRamp": [
+          "#41481f",
+          "#6c7835",
+          "#97a84a",
+          "#d9f06a",
+          "#e2f38f",
+          "#eaf6ad",
+          "#f1f9ca",
+          "#f9fce8"
+        ]
+      },
+      "leaf": {
+        "role": "primary",
+        "displayName": "Leaf",
+        "canonical": "#24714f",
+        "tonalRamp": [
+          "#0a2117",
+          "#123827",
+          "#194f37",
+          "#24714f",
+          "#5a947b",
+          "#86b09e",
+          "#b2cdc1",
+          "#dee9e4"
+        ]
+      },
+      "leaf-wash": {
+        "role": "primary",
+        "displayName": "Leaf Wash",
+        "canonical": "#d7eadb",
+        "tonalRamp": [
+          "#404641",
+          "#6b756d",
+          "#96a399",
+          "#d7eadb",
+          "#e1efe4",
+          "#e9f3eb",
+          "#f1f7f2",
+          "#f9fbf9"
+        ]
+      },
+      "hunter-orange": {
+        "role": "secondary",
+        "displayName": "Hunter Orange",
+        "canonical": "#f0641e",
+        "tonalRamp": [
+          "#481e09",
+          "#78320f",
+          "#a84615",
+          "#f0641e",
+          "#f38a56",
+          "#f6a983",
+          "#f9c8b0",
+          "#fce7dd"
+        ]
+      },
+      "orange-ink": {
+        "role": "secondary",
+        "displayName": "Orange Ink",
+        "canonical": "#1d0d04",
+        "tonalRamp": [
+          "#080301",
+          "#0e0602",
+          "#140902",
+          "#1d0d04",
+          "#554942",
+          "#827974",
+          "#afaaa7",
+          "#dddad9"
+        ]
+      },
+      "orange-text": {
+        "role": "secondary",
+        "displayName": "Orange Text",
+        "canonical": "#9c3406",
+        "tonalRamp": [
+          "#2e0f01",
+          "#4e1a03",
+          "#6d2404",
+          "#9c3406",
+          "#b46644",
+          "#c88f76",
+          "#dcb7a7",
+          "#f0e0d9"
+        ]
+      },
+      "orange-wash": {
+        "role": "secondary",
+        "displayName": "Orange Wash",
+        "canonical": "#ffe0ce",
+        "tonalRamp": [
+          "#4c433d",
+          "#7f7067",
+          "#b29c90",
+          "#ffe0ce",
+          "#ffe7da",
+          "#ffede4",
+          "#fff4ed",
+          "#fffaf7"
+        ]
+      },
+      "ground": {
+        "role": "neutral",
+        "displayName": "Ground",
+        "canonical": "#e6ece3",
+        "tonalRamp": [
+          "#454644",
+          "#737671",
+          "#a1a59e",
+          "#e6ece3",
+          "#ecf0ea",
+          "#f1f4ef",
+          "#f6f8f5",
+          "#fbfcfa"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Panel",
+        "canonical": "#fafcf8",
+        "tonalRamp": [
+          "#4b4b4a",
+          "#7d7e7c",
+          "#afb0ad",
+          "#fafcf8",
+          "#fbfcf9",
+          "#fcfdfb",
+          "#fdfdfc",
+          "#fefefd"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Line",
+        "canonical": "#d3ddd1",
+        "tonalRamp": [
+          "#3f423e",
+          "#696e68",
+          "#939a92",
+          "#d3ddd1",
+          "#dee5dc",
+          "#e6ece5",
+          "#eff3ee",
+          "#f8f9f8"
+        ]
+      },
+      "line-strong": {
+        "role": "neutral",
+        "displayName": "Line Strong",
+        "canonical": "#7f9486",
+        "tonalRamp": [
+          "#262c28",
+          "#3f4a43",
+          "#58675d",
+          "#7f9486",
+          "#9faea4",
+          "#b8c4bc",
+          "#d2d9d4",
+          "#ebeeec"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#14231c",
+        "tonalRamp": [
+          "#060a08",
+          "#0a110e",
+          "#0e1813",
+          "#14231c",
+          "#4e5a54",
+          "#7d8682",
+          "#acb2af",
+          "#dbdedc"
+        ]
+      },
+      "ink-soft": {
+        "role": "neutral",
+        "displayName": "Ink Soft",
+        "canonical": "#44594d",
+        "tonalRamp": [
+          "#141a17",
+          "#222c26",
+          "#2f3e35",
+          "#44594d",
+          "#728279",
+          "#98a39d",
+          "#bdc4c0",
+          "#e2e6e4"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "body": {
+        "displayName": "Schibsted Grotesk",
+        "purpose": "Everything."
+      }
+    },
+    "shadows": [
+      {
+        "name": "toast",
+        "value": "0 8px 24px rgb(20 35 28 / .25)",
+        "purpose": "Short messages only."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease",
+        "value": "cubic-bezier(.2, .8, .2, 1)",
+        "purpose": "160-420ms; off with reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "stack",
+        "value": "1080px"
+      },
+      {
+        "name": "mobile",
+        "value": "800px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "description": "Main action of a panel.",
+      "html": "<button class=\"ds-btn\">Bloquear</button>",
+      "css": ".ds-btn{font:600 1rem/1.2 \"Schibsted Grotesk\",sans-serif;border-radius:6px;padding:10px 16px;cursor:pointer;background:#16382d;color:#fff;border:1px solid #16382d}.ds-btn:hover{background:#24483c}.ds-btn:focus-visible{outline:3px solid #f0641e;outline-offset:2px}.ds-btn:active{transform:translateY(1px)}"
+    },
+    {
+      "name": "Quiet button",
+      "kind": "button",
+      "description": "Every other action.",
+      "html": "<button class=\"ds-quiet\">Ver todos</button>",
+      "css": ".ds-quiet{font:600 1rem/1.2 \"Schibsted Grotesk\",sans-serif;border-radius:6px;padding:10px 16px;cursor:pointer;background:transparent;color:#14231c;border:1px solid #7f9486}.ds-quiet:hover{background:#e7eee4}.ds-quiet:focus-visible{outline:3px solid #f0641e;outline-offset:2px}"
+    },
+    {
+      "name": "Field",
+      "kind": "input",
+      "description": "Label above, help below.",
+      "html": "<label class=\"ds-field\">Endereço IP<input placeholder=\"203.0.113.10\"></label>",
+      "css": ".ds-field{display:grid;gap:5px;font:550 .9375rem \"Schibsted Grotesk\",sans-serif;color:#14231c}.ds-field input{font:inherit;padding:9px 11px;border:1px solid #7f9486;border-radius:6px;background:#fff}.ds-field input:focus-visible{outline:3px solid #f0641e;outline-offset:2px}"
+    },
+    {
+      "name": "Current menu item",
+      "kind": "nav",
+      "description": "Where the person is.",
+      "html": "<a class=\"ds-nav\">Visão geral</a>",
+      "css": ".ds-nav{display:block;width:204px;padding:6px 10px;border-radius:6px;background:#d9f06a;color:#14231c;font:650 1rem \"Schibsted Grotesk\",sans-serif}"
+    },
+    {
+      "name": "Urgent label",
+      "kind": "chip",
+      "description": "State that needs attention.",
+      "html": "<span class=\"ds-tag\">Passou do limite</span>",
+      "css": ".ds-tag{display:inline-block;padding:2px 10px;border-radius:99px;background:#ffe0ce;color:#9c3406;font:600 .9rem \"Schibsted Grotesk\",sans-serif}"
+    },
+    {
+      "name": "Decision block",
+      "kind": "custom",
+      "description": "The one thing to decide.",
+      "html": "<div class=\"ds-decide\"><strong>Bloquear 203.0.113.48?</strong><p>6 toques na última hora.</p></div>",
+      "css": ".ds-decide{max-width:300px;padding:20px;border-radius:10px;background:#f0641e;color:#1d0d04;font:400 1rem/1.45 \"Schibsted Grotesk\",sans-serif}.ds-decide strong{font-size:1.3rem}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Trail Camera",
+    "overview": "The panel reads like the record card of a trail camera: who passed, when, and what to do about it. A sentence answers first, the record supports it, and one block asks for a decision when there is one.\n\nIt is a field instrument, not a control room. The previous look (neon cyan and purple, glass, glowing charts) was rejected by the owner and must not return.",
+    "keyCharacteristics": [
+      "The page title is the answer, not the name of the screen, on the overview.",
+      "One font family, few sizes, tabular data in plain tables.",
+      "Orange is rare, so it means something.",
+      "Screens say plainly when an option has no effect yet."
+    ],
+    "rules": [
+      {
+        "name": "The Orange Rule",
+        "body": "Orange appears only where a person must decide, or where something is wrong.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do write the answer first and the detail after.",
+      "Do pair every color with a word; state is never color alone.",
+      "Do show intruder data as plain text."
+    ],
+    "donts": [
+      "Don't use orange for decoration.",
+      "Don't use neon, glass, gradients on text or emoji as icons.",
+      "Don't load fonts, scripts or images from another server.",
+      "Don't show something as active when it is not."
+    ]
+  }
+}

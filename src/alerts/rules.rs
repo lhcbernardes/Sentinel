@@ -25,19 +25,14 @@ pub enum AlertCondition {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AlertSeverity {
     Info,
     Low,
+    #[default]
     Medium,
     High,
     Critical,
-}
-
-impl Default for AlertSeverity {
-    fn default() -> Self {
-        Self::Medium
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +97,12 @@ pub struct AlertRule {
 }
 
 impl AlertRule {
-    pub fn new(name: String, condition: AlertCondition, action: AlertAction, severity: AlertSeverity) -> Self {
+    pub fn new(
+        name: String,
+        condition: AlertCondition,
+        action: AlertAction,
+        severity: AlertSeverity,
+    ) -> Self {
         Self {
             id: format!("rule-{}", chrono::Utc::now().timestamp_millis()),
             name,

@@ -62,30 +62,42 @@ pub struct ClientManager {
 impl ClientManager {
     pub fn new() -> Self {
         let mut policies = HashMap::new();
-        policies.insert(DeviceGroup::Trusted, GroupPolicies {
-            block_trackers: false,
-            block_malware: true,
-            block_adult: false,
-            allow_internet: true,
-        });
-        policies.insert(DeviceGroup::Kids, GroupPolicies {
-            block_trackers: true,
-            block_malware: true,
-            block_adult: true,
-            allow_internet: true,
-        });
-        policies.insert(DeviceGroup::Guests, GroupPolicies {
-            block_trackers: true,
-            block_malware: true,
-            block_adult: false,
-            allow_internet: true,
-        });
-        policies.insert(DeviceGroup::IoT, GroupPolicies {
-            block_trackers: true,
-            block_malware: true,
-            block_adult: false,
-            allow_internet: true,
-        });
+        policies.insert(
+            DeviceGroup::Trusted,
+            GroupPolicies {
+                block_trackers: false,
+                block_malware: true,
+                block_adult: false,
+                allow_internet: true,
+            },
+        );
+        policies.insert(
+            DeviceGroup::Kids,
+            GroupPolicies {
+                block_trackers: true,
+                block_malware: true,
+                block_adult: true,
+                allow_internet: true,
+            },
+        );
+        policies.insert(
+            DeviceGroup::Guests,
+            GroupPolicies {
+                block_trackers: true,
+                block_malware: true,
+                block_adult: false,
+                allow_internet: true,
+            },
+        );
+        policies.insert(
+            DeviceGroup::IoT,
+            GroupPolicies {
+                block_trackers: true,
+                block_malware: true,
+                block_adult: false,
+                allow_internet: true,
+            },
+        );
         policies.insert(DeviceGroup::Default, GroupPolicies::default());
 
         Self {
@@ -108,7 +120,11 @@ impl ClientManager {
     }
 
     pub fn get_device_group(&self, mac: &str) -> DeviceGroup {
-        self.memberships.read().get(mac).cloned().unwrap_or(DeviceGroup::Default)
+        self.memberships
+            .read()
+            .get(mac)
+            .cloned()
+            .unwrap_or(DeviceGroup::Default)
     }
 
     pub fn update_policies(&self, group_id: &str, new_policies: GroupPolicies) -> bool {
@@ -121,7 +137,11 @@ impl ClientManager {
     }
 
     pub fn get_policies(&self, group: DeviceGroup) -> GroupPolicies {
-        self.policies.read().get(&group).cloned().unwrap_or_default()
+        self.policies
+            .read()
+            .get(&group)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn get_all_group_ids(&self) -> Vec<&'static str> {
@@ -129,7 +149,8 @@ impl ClientManager {
     }
 
     pub fn get_members_for_group(&self, group: DeviceGroup) -> Vec<String> {
-        self.memberships.read()
+        self.memberships
+            .read()
             .iter()
             .filter(|(_, &g)| g == group)
             .map(|(mac, _)| mac.clone())

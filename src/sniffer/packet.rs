@@ -13,6 +13,10 @@ pub struct PacketInfo {
     pub size: u32,
     pub src_mac: Option<Cow<'static, str>>,
     pub dst_mac: Option<Cow<'static, str>>,
+    /// First packet of a TCP connection (SYN without ACK): tells who called
+    /// whom. Every later packet, replies included, leaves it false.
+    #[serde(skip)]
+    pub opens_connection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -63,6 +67,7 @@ mod tests {
             size: 1500,
             src_mac: Some(Cow::Borrowed("00:11:22:33:44:55")),
             dst_mac: Some(Cow::Borrowed("aa:bb:cc:dd:ee:ff")),
+            opens_connection: true,
         };
 
         assert_eq!(packet.protocol, Protocol::Tcp);

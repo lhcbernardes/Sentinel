@@ -117,7 +117,7 @@ impl BlocklistUpdater {
             "https://raw.githubusercontent.com/StevenBlack/hosts/master/data/StevenBlack/hosts",
             "https://v.firebog.net/hosts/Easylist.txt",
             "https://v.firebog.net/hosts/AdguardDNS.txt",
-            "https://urlhaus.abuse.ch/downloads/hostfile/",
+            "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
             "https://hostfiles.frogeye.fr/firstparty-only-trackers-hosts.txt",
         ];
 

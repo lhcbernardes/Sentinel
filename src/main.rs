@@ -7,8 +7,10 @@ use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use sentinel_rs::devices::oui;
+use sentinel_rs::honeypot::{HoneypotConfig, HoneypotManager};
 use sentinel_rs::sniffer::{list_interfaces, Sniffer};
-use sentinel_rs::{anomaly, blocking, db, devices, web, AppState};
+use sentinel_rs::threatintel::ThreatIntelligence;
+use sentinel_rs::{alerts, anomaly, blocking, db, devices, web, AppState, Components};
 
 fn setup_logging() {
     let subscriber = FmtSubscriber::builder()
@@ -22,6 +24,24 @@ fn setup_logging() {
     if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
         eprintln!("Failed to set tracing subscriber: {}", e);
     }
+}
+
+/// Ctrl+C, or the SIGTERM that systemd and Docker send. Without the second one
+/// the firewall rules would be left behind when the service stops.
+async fn wait_for_shutdown() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = ctrl_c.await;
 }
 
 fn get_oui_path() -> PathBuf {
@@ -38,15 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let interfaces = list_interfaces();
     if interfaces.is_empty() {
-        error!("No network interfaces found. Run as root or with net_raw capability.");
-        return Ok(());
+        warn!("No network interface available for capture. Traps and the dashboard still work.");
     }
-
     info!("Available interfaces: {:?}", interfaces);
-
-    let interface = std::env::var("INTERFACE").unwrap_or_else(|_| String::new());
-
-    info!("Using interface: {}", interface);
+    let interface = std::env::var("INTERFACE").unwrap_or_default();
 
     // Initialize database path first
     let db_path = std::env::var("DB_PATH")
@@ -83,12 +98,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize managers
     let (alert_tx, _) = broadcast::channel(1000);
     let device_manager = Arc::new(devices::DeviceManager::new(alert_tx.clone()));
-    let anomaly_detector = Arc::new(anomaly::AnomalyDetector::new(alert_tx));
+    match database.get_devices() {
+        Ok(known) => device_manager.load_known(known),
+        Err(e) => tracing::warn!("Known devices not loaded: {e}"),
+    }
+    let anomaly_detector = Arc::new(anomaly::AnomalyDetector::new(alert_tx.clone()));
 
     // Initialize blocking components
     let blocklist = Arc::new(blocking::Blocklist::new());
     let dns_rewrite = Arc::new(blocking::DnsRewriteManager::new());
-    
+
     // Load blocklists as a tokio task
     let blocklist_clone = blocklist.clone();
     tokio::spawn(async move {
@@ -114,10 +133,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v == "true")
         .unwrap_or(false);
 
+    let dns_upstream = match std::env::var("DNS_UPSTREAM") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .or_else(|_| v.trim().parse().map(|ip| std::net::SocketAddr::new(ip, 53)))
+            .map_err(|_| format!("DNS_UPSTREAM is not an IP address: {v}"))?,
+        _ => std::net::SocketAddr::from(([1, 1, 1, 1], 53)),
+    };
     let dns_sinkhole = Arc::new(blocking::DnsSinkhole::new(
         blocklist.clone(),
         dns_rewrite.clone(),
-        !dns_sinkhole_enabled, // allow_fallback
+        dns_upstream,
     ));
 
     let firewall_enabled = std::env::var("FIREWALL_ENABLED")
@@ -132,33 +159,106 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Wait for blocklist loading to complete
     // OUI loading is running in background, don't wait for it
 
+    // Trusted addresses come first, so a restored block can never hit one.
+    for t in database.trusted_ips()? {
+        firewall.set_trusted(&t.ip, true);
+    }
     if firewall_enabled {
-        if let Err(e) = firewall.init() {
-            error!("Failed to initialize firewall: {}", e);
-        } else {
-            info!("Firewall manager initialized");
-        }
-        
-        // Wire GeoIP from Firewall to AnomalyDetector
-        let geoip = firewall.get_geoip();
-        let blocked_countries = firewall.get_blocked_countries_set();
-        anomaly_detector.set_geoip(geoip.clone(), blocked_countries);
-        
-        // Load GeoIP database if path provided
-        if let Ok(db_path) = std::env::var("GEOIP_DB_PATH") {
-            let _ = geoip.load_database(db_path);
+        match firewall.init() {
+            Ok(()) => {
+                info!("Firewall manager initialized");
+                for b in database.blocked_ips()? {
+                    if let Err(e) = firewall.block_ip(&b.ip) {
+                        warn!("Saved block of {} not applied: {}", b.ip, e);
+                    }
+                }
+            }
+            Err(e) => error!("Firewall inactive, nothing will be blocked: {}", e),
         }
     }
 
-    let app_state = Arc::new(AppState::new(
-        device_manager.clone(),
-        anomaly_detector.clone(),
+    let geoip = firewall.get_geoip();
+    anomaly_detector.set_geoip(geoip.clone(), firewall.get_blocked_countries_set());
+    if let Ok(path) = std::env::var("GEOIP_DB_PATH") {
+        let _ = geoip.load_database(path);
+    }
+
+    let threat_intel = Arc::new(ThreatIntelligence::new());
+    let honeypot = Arc::new(HoneypotManager::new(
+        HoneypotConfig::from_env(),
         database.clone(),
-        blocklist.clone(),
-        dns_sinkhole.clone(),
         firewall.clone(),
-        dns_rewrite.clone(),
+        threat_intel.clone(),
+        alert_tx.clone(),
     ));
+
+    let app_state = Arc::new(AppState::new(Components {
+        device_manager: device_manager.clone(),
+        anomaly_detector: anomaly_detector.clone(),
+        database: database.clone(),
+        blocklist: blocklist.clone(),
+        dns_sinkhole: dns_sinkhole.clone(),
+        firewall: firewall.clone(),
+        dns_rewrite: dns_rewrite.clone(),
+        threat_intel: threat_intel.clone(),
+        honeypot: honeypot.clone(),
+        dns_enabled: dns_sinkhole_enabled,
+        interface: interface.clone(),
+    })?);
+    app_state.restore_settings();
+
+    tokio::spawn(alerts::dispatcher::run(
+        app_state.clone(),
+        alert_tx.subscribe(),
+    ));
+    let state_for_packets = app_state.clone();
+    let mut packet_rx = app_state.packet_tx.subscribe();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match packet_rx.recv().await {
+                Ok(packet) => state_for_packets.record_packet(packet),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    // The panel takes its port before the traps do: a trap configured on the
+    // same port must lose the dispute, not lock the administrator out.
+    let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
+        error!("Failed to bind to {}: {}", addr, e);
+        format!("Failed to bind to {}: {}", addr, e)
+    })?;
+    info!("Web server listening on http://{}", addr);
+
+    honeypot.start().await;
+
+    if std::env::var("THREAT_FEEDS_ENABLED").map_or(true, |v| v != "false") {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                if let Err(e) = threat_intel.update_all().await {
+                    warn!("Threat feeds unavailable: {}", e);
+                }
+            }
+        });
+    }
+
+    let state_for_backup = app_state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            if state_for_backup.backup.should_auto_backup() {
+                let content = state_for_backup.backup_content();
+                if let Err(e) = state_for_backup.backup.create_backup(content) {
+                    warn!("Automatic backup failed: {}", e);
+                }
+            }
+        }
+    });
 
     // Shared shutdown flag for sniffer thread
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -170,10 +270,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if sniffer_enabled {
         let sniffer = Sniffer::new(interface);
-        
+
         // Start background tasks for managers
         device_manager.clone().start_sync_task(database.clone());
-        
+
         let ad_cleanup = anomaly_detector.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -195,10 +295,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start web server and async tasks on a single tokio runtime
     let router = web::create_router(app_state.clone());
-    let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-
-    info!("Starting web server on http://{}", addr);
-
     // Start DNS sinkhole as a tokio task (not a separate runtime)
     if dns_sinkhole_enabled {
         let dns_port: u16 = std::env::var("DNS_PORT")
@@ -208,10 +304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dns = dns_sinkhole.clone();
         tokio::spawn(async move {
             if let Err(e) = dns.start(dns_port).await {
-                tracing::error!("DNS sinkhole error: {}", e);
+                tracing::error!("DNS filter not started: {}", e);
             }
         });
-        info!("DNS sinkhole started on port {}", dns_port);
     }
 
     // Start periodic session cleanup task
@@ -225,17 +320,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Start periodic template cache cleanup
-    let cache_for_cleanup = app_state.template_cache.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(600)); // every 10 min
-        loop {
-            interval.tick().await;
-            cache_for_cleanup.cleanup();
-            tracing::debug!("Cleaned up expired template cache entries");
-        }
-    });
-
     // Start periodic database cleanup task
     let db_for_cleanup = database.clone();
     tokio::spawn(async move {
@@ -243,6 +327,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval.tick().await; // skip the first immediate tick
         loop {
             interval.tick().await;
+            if let Err(e) = db_for_cleanup.cleanup_trap_events(30) {
+                tracing::warn!("Trap cleanup failed: {}", e);
+            }
             match db_for_cleanup.cleanup_old_logs(30) {
                 Ok(count) => {
                     if count > 0 {
@@ -254,35 +341,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Bind listener
-    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
-        error!("Failed to bind to {}: {}", addr, e);
-        format!("Failed to bind to {}: {}", addr, e)
-    })?;
-    info!("Web server listening on http://{}", addr);
-
-    // Graceful shutdown: wait for Ctrl+C
+    // Open dashboards hold a live connection that never ends by itself, so the
+    // drain has a limit: past it the process leaves and frees its ports.
+    const DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let shutdown_flag_for_signal = shutdown_flag.clone();
     let firewall_for_cleanup = firewall.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to install Ctrl+C handler");
-            info!("Shutdown signal received — draining connections...");
-
-            // Signal the sniffer thread to stop
-            shutdown_flag_for_signal.store(true, Ordering::SeqCst);
-
-            // Cleanup firewall rules
-            firewall_for_cleanup.cleanup();
-            info!("Firewall rules cleaned up");
-        })
-        .await
-        .map_err(|e| {
+    tokio::spawn(async move {
+        wait_for_shutdown().await;
+        info!("Shutdown signal received — draining connections...");
+        shutdown_flag_for_signal.store(true, Ordering::SeqCst);
+        firewall_for_cleanup.cleanup();
+        let _ = stop_tx.send(true);
+    });
+    let mut drain_rx = stop_rx.clone();
+    let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = axum::serve(listener, service).with_graceful_shutdown(async move {
+        let _ = drain_rx.wait_for(|stop| *stop).await;
+    });
+    tokio::select! {
+        result = async { server.await } => result.map_err(|e| {
             error!("Web server error: {}", e);
             format!("Web server error: {}", e)
-        })?;
+        })?,
+        _ = async {
+            let _ = stop_rx.wait_for(|stop| *stop).await;
+            tokio::time::sleep(DRAIN_LIMIT).await;
+        } => info!("Closing the dashboards still open"),
+    }
 
     info!("Sentinel-RS shut down gracefully");
     Ok(())

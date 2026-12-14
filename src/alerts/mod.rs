@@ -1,9 +1,13 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+pub mod dispatcher;
 pub mod rules;
 
-pub use rules::{AlertAction, AlertCondition, AlertContext, AlertRule, AlertRuleEngine, ComparisonOp, AlertSeverity as RuleSeverity};
+pub use rules::{
+    AlertAction, AlertCondition, AlertContext, AlertRule, AlertRuleEngine,
+    AlertSeverity as RuleSeverity, ComparisonOp,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Serialize, Deserialize)]
 pub enum AlertSeverity {

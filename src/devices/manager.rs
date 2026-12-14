@@ -1,15 +1,21 @@
 use crate::devices::device::{Device, RiskLevel};
 use crate::devices::oui::lookup_manufacturer;
 use dashmap::DashMap;
-use tokio::sync::broadcast;
-use tracing::{info, warn, debug};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
 
 use crate::sniffer::PacketInfo;
 
+/// Limit against a flood of forged addresses.
+const MAX_KNOWN: usize = 20_000;
+
 pub struct DeviceManager {
+    /// Seen in the last minutes.
     devices: DashMap<String, Device>,
+    /// Seen before and quiet now: coming back does not make them new.
+    known: DashMap<String, Device>,
     dirty: DashMap<String, bool>,
     alert_tx: broadcast::Sender<crate::anomaly::Alert>,
 }
@@ -18,22 +24,34 @@ impl DeviceManager {
     pub fn new(alert_tx: broadcast::Sender<crate::anomaly::Alert>) -> Self {
         Self {
             devices: DashMap::with_capacity(256),
+            known: DashMap::new(),
             dirty: DashMap::with_capacity(256),
             alert_tx,
         }
     }
 
-    pub fn process_packet(&self, packet: &PacketInfo) {
-        if let Some(ref src_mac) = packet.src_mac {
-            self.update_device(src_mac, packet);
-        }
-
-        if let Some(ref dst_mac) = packet.dst_mac {
-            self.update_device(dst_mac, packet);
+    /// Devices recorded before the service started.
+    pub fn load_known(&self, devices: Vec<Device>) {
+        for device in devices.into_iter().take(MAX_KNOWN) {
+            self.known.insert(device.mac_address.clone(), device);
         }
     }
 
-    fn update_device(&self, mac: &str, packet: &PacketInfo) {
+    pub fn process_packet(&self, packet: &PacketInfo) {
+        if let Some(ref src_mac) = packet.src_mac {
+            self.update_device(src_mac, packet, packet.src_ip);
+        }
+
+        if let Some(ref dst_mac) = packet.dst_mac {
+            self.update_device(dst_mac, packet, packet.dst_ip);
+        }
+    }
+
+    fn update_device(&self, mac: &str, packet: &PacketInfo, ip: std::net::IpAddr) {
+        // Broadcast and multicast destinations are not devices.
+        if u8::from_str_radix(mac.get(..2).unwrap_or(""), 16).is_ok_and(|b| b & 1 == 1) {
+            return;
+        }
         let mac_key = if mac.bytes().all(|b| b.is_ascii_lowercase() || b == b':') {
             mac.to_string()
         } else {
@@ -41,6 +59,9 @@ impl DeviceManager {
         };
 
         let mut device = self.devices.entry(mac_key.clone()).or_insert_with(|| {
+            if let Some((_, known)) = self.known.remove(&mac_key) {
+                return known;
+            }
             let mut d = Device::new(mac_key.clone());
             d.manufacturer = lookup_manufacturer(&mac_key);
 
@@ -57,9 +78,9 @@ impl DeviceManager {
         });
 
         // Mutate the device in-place
-        device.update(packet);
+        device.update(packet, ip);
         device.risk_level = RiskLevel::from_open_ports(device.open_ports.len());
-        
+
         // Mark as dirty for sync
         self.dirty.insert(mac_key, true);
     }
@@ -67,13 +88,13 @@ impl DeviceManager {
     pub fn start_sync_task(self: Arc<Self>, database: Arc<crate::db::Database>) {
         let manager = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30)); 
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
             const TTL: i64 = 300_000; // 5 minutes in milliseconds
 
             loop {
                 interval.tick().await;
                 let now = chrono::Utc::now().timestamp_millis();
-                
+
                 // 1. Sync dirty devices to DB
                 let mut dirty_macs = Vec::new();
                 for r in manager.dirty.iter() {
@@ -114,7 +135,11 @@ impl DeviceManager {
 
                 for mac in to_evict {
                     debug!("Evicting inactive device from cache: {}", mac);
-                    manager.devices.remove(&mac);
+                    if let Some((mac, device)) = manager.devices.remove(&mac) {
+                        if manager.known.len() < MAX_KNOWN {
+                            manager.known.insert(mac, device);
+                        }
+                    }
                 }
             }
         });
@@ -144,13 +169,16 @@ impl DeviceManager {
         let high_risk = self
             .devices
             .iter()
-            .filter(|r| r.value().risk_level == RiskLevel::High || r.value().risk_level == RiskLevel::Critical)
+            .filter(|r| {
+                r.value().risk_level == RiskLevel::High
+                    || r.value().risk_level == RiskLevel::Critical
+            })
             .count();
 
         DeviceStats {
             total_devices: total,
             local_devices: local_count,
-            remote_devices: if total > local_count { total - local_count } else { 0 },
+            remote_devices: total.saturating_sub(local_count),
             high_risk_count: high_risk,
         }
     }
@@ -172,4 +200,33 @@ pub struct DeviceStats {
     pub local_devices: usize,
     pub remote_devices: usize,
     pub high_risk_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_seen_before_is_not_new() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let manager = DeviceManager::new(tx);
+        manager.load_known(vec![Device::new("00:1b:a9:00:00:01".to_string())]);
+        let from = |mac: &'static str| PacketInfo {
+            timestamp: 1,
+            src_ip: "192.168.0.9".parse().unwrap(),
+            dst_ip: "192.168.0.1".parse().unwrap(),
+            src_port: None,
+            dst_port: None,
+            protocol: crate::sniffer::packet::Protocol::Udp,
+            size: 60,
+            src_mac: Some(mac.into()),
+            dst_mac: None,
+            opens_connection: false,
+        };
+        manager.process_packet(&from("00:1b:a9:00:00:01"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(manager.get_all().len(), 1);
+        manager.process_packet(&from("00:1b:a9:00:00:02"));
+        assert_eq!(rx.try_recv().unwrap().source_ip, "00:1b:a9:00:00:02");
+    }
 }

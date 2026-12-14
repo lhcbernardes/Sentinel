@@ -8,6 +8,9 @@ use tracing::info;
 use crate::anomaly::detector::{Alert, AlertType, Severity};
 use crate::devices::Device;
 
+mod security;
+pub use security::{BlockedIp, Offender, StoredUser, TrapEvent, TrustedIp};
+
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: std::path::PathBuf,
@@ -17,14 +20,18 @@ impl Database {
     pub fn new(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
 
-        // Performance pragmas: WAL mode for concurrent reads+writes,
-        // NORMAL sync for better write throughput with reasonable safety,
-        // busy_timeout to retry on lock contention instead of failing immediately.
-        // mmap_size for memory-mapped I/O, page_size optimization.
-        // Performance pragmas optimized for high throughput
+        // The file holds password hashes and the network history.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to protect database file: {}", e))?;
+        }
+
+        // WAL + NORMAL survives a crash or power cut without corrupting the file.
         conn.execute_batch(
-            "PRAGMA journal_mode = MEMORY;
-             PRAGMA synchronous = OFF;
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -64000;
              PRAGMA foreign_keys = ON;
@@ -41,7 +48,12 @@ impl Database {
         };
 
         db.init_schema()?;
+        db.init_security_schema()?;
         Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn init_schema(&self) -> Result<(), String> {
@@ -357,6 +369,9 @@ impl Database {
                     alert_type: match alert_type.as_str() {
                         "NewDevice" => AlertType::NewDevice,
                         "PortScan" => AlertType::PortScan,
+                        "BruteForce" => AlertType::BruteForce,
+                        "BlockedCountry" => AlertType::BlockedCountry,
+                        "Honeypot" => AlertType::Honeypot,
                         _ => AlertType::SuspiciousTraffic,
                     },
                     source_ip: row.get(3)?,
@@ -380,7 +395,7 @@ impl Database {
     pub fn cleanup_old_logs(&self, max_age_days: i64) -> Result<usize, String> {
         let conn = self.conn.lock();
 
-        // Use millisecond cutoff since packet timestamps are in millis
+        // Every timestamp in the database is in milliseconds.
         let cutoff_secs = chrono::Utc::now().timestamp() - (max_age_days * 86400);
         let cutoff_millis = cutoff_secs * 1000;
 
@@ -396,7 +411,7 @@ impl Database {
             })?;
 
         let alerts_deleted = conn
-            .execute("DELETE FROM alerts WHERE timestamp < ?", [cutoff_secs])
+            .execute("DELETE FROM alerts WHERE timestamp < ?", [cutoff_millis])
             .map_err(|e| {
                 let _ = conn.execute_batch("ROLLBACK");
                 format!("Failed to cleanup alerts: {}", e)
@@ -433,8 +448,9 @@ impl Database {
         let db_size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
 
         // Run incremental vacuum if needed
-        if db_size_bytes > 1024 * 1024 * 100 { // 100MB
-             let _ = conn.execute("PRAGMA incremental_vacuum(100)", []);
+        if db_size_bytes > 1024 * 1024 * 100 {
+            // 100MB
+            let _ = conn.execute("PRAGMA incremental_vacuum(100)", []);
         }
 
         DbStats {
@@ -447,7 +463,8 @@ impl Database {
 
     pub fn compact(&self) -> Result<(), String> {
         let conn = self.conn.lock();
-        conn.execute("VACUUM", []).map_err(|e| format!("Failed to vacuum: {}", e))?;
+        conn.execute("VACUUM", [])
+            .map_err(|e| format!("Failed to vacuum: {}", e))?;
         Ok(())
     }
 

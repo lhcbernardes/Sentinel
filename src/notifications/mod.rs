@@ -1,11 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotificationConfig {
     pub telegram: Option<TelegramConfig>,
     pub slack: Option<SlackConfig>,
     pub email: Option<EmailConfig>,
+    /// Discord-compatible webhook (the one BlackHole Sentinel used).
+    #[serde(default)]
+    pub webhook: Option<WebhookConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub enabled: bool,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +59,12 @@ pub enum NotificationSeverity {
     Critical,
 }
 
+impl std::fmt::Display for NotificationSeverity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
 /// Per-channel send timeout.
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,55 +73,60 @@ pub struct NotificationManager {
     client: reqwest::Client,
 }
 
+fn check_url(url: &str) -> Result<(), String> {
+    match url::Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "https" | "http") && u.host().is_some() => Ok(()),
+        _ => Err("O endereço do webhook precisa começar com https://".to_string()),
+    }
+}
+
+/// Errors from reqwest print the full URL, and here the URL is the secret.
+async fn deliver(request: reqwest::RequestBuilder) -> Result<(), String> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("o serviço respondeu {}", response.status()))
+    }
+}
+
 impl NotificationManager {
     pub fn new() -> Self {
         Self {
-            config: parking_lot::RwLock::new(NotificationConfig {
-                telegram: None,
-                slack: None,
-                email: None,
-            }),
+            config: parking_lot::RwLock::new(NotificationConfig::default()),
             client: reqwest::Client::builder()
                 .timeout(CHANNEL_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
-    pub fn configure_telegram(&self, config: TelegramConfig) -> Result<(), String> {
-        if config.bot_token.is_empty() {
-            return Err("Telegram bot_token cannot be empty".to_string());
+    /// Checks only the channels that are switched on, then replaces the whole
+    /// configuration.
+    pub fn configure(&self, config: NotificationConfig) -> Result<(), String> {
+        if let Some(t) = config.telegram.as_ref().filter(|c| c.enabled) {
+            let valid_token = t
+                .bot_token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-'));
+            if t.bot_token.is_empty() || !valid_token {
+                return Err("Token do Telegram inválido".to_string());
+            }
+            if t.chat_ids.iter().all(|c| c.is_empty()) {
+                return Err("Informe o chat do Telegram".to_string());
+            }
         }
-        if config.chat_ids.is_empty() {
-            return Err("Telegram chat_ids cannot be empty".to_string());
+        if let Some(c) = config.slack.as_ref().filter(|c| c.enabled) {
+            check_url(&c.webhook_url)?;
         }
-        self.config.write().telegram = Some(config);
-        Ok(())
-    }
-
-    pub fn configure_slack(&self, config: SlackConfig) -> Result<(), String> {
-        if config.webhook_url.is_empty() {
-            return Err("Slack webhook_url cannot be empty".to_string());
+        if let Some(c) = config.webhook.as_ref().filter(|c| c.enabled) {
+            check_url(&c.url)?;
         }
-        // Validate URL format
-        if url::Url::parse(&config.webhook_url).is_err() {
-            return Err("Slack webhook_url is not a valid URL".to_string());
-        }
-        self.config.write().slack = Some(config);
-        Ok(())
-    }
-
-    pub fn configure_email(&self, config: EmailConfig) -> Result<(), String> {
-        if config.smtp_server.is_empty() {
-            return Err("SMTP server cannot be empty".to_string());
-        }
-        if config.smtp_port == 0 {
-            return Err("SMTP port must be > 0".to_string());
-        }
-        if config.to_emails.is_empty() {
-            return Err("Email recipients cannot be empty".to_string());
-        }
-        self.config.write().email = Some(config);
+        *self.config.write() = config;
         Ok(())
     }
 
@@ -114,24 +134,19 @@ impl NotificationManager {
     /// Returns a list of errors for channels that failed.
     pub async fn send(&self, notification: NotificationMessage) -> Vec<String> {
         let config = self.config.read().clone();
-        let mut errors = Vec::new();
-
-        // Send to all channels concurrently with individual timeouts
-        let (tg_result, sl_result, em_result) = tokio::join!(
-            self.send_telegram_safe(&config.telegram, &notification),
-            self.send_slack_safe(&config.slack, &notification),
-            self.send_email_safe(&config.email, &notification),
+        let (telegram, slack, webhook) = tokio::join!(
+            self.send_telegram(&config.telegram, &notification),
+            self.send_slack(&config.slack, &notification),
+            self.send_webhook(&config.webhook, &notification),
         );
-
-        if let Err(e) = tg_result {
-            errors.push(format!("Telegram: {}", e));
-        }
-        if let Err(e) = sl_result {
-            errors.push(format!("Slack: {}", e));
-        }
-        if let Err(e) = em_result {
-            errors.push(format!("Email: {}", e));
-        }
+        let errors: Vec<String> = [
+            ("Telegram", telegram),
+            ("Slack", slack),
+            ("Webhook", webhook),
+        ]
+        .into_iter()
+        .filter_map(|(name, r)| r.err().map(|e| format!("{name}: {e}")))
+        .collect();
 
         if !errors.is_empty() {
             tracing::warn!("Notification errors: {:?}", errors);
@@ -140,113 +155,67 @@ impl NotificationManager {
         errors
     }
 
-    async fn send_telegram_safe(
+    async fn send_telegram(
         &self,
         config: &Option<TelegramConfig>,
-        notification: &NotificationMessage,
+        n: &NotificationMessage,
     ) -> Result<(), String> {
-        let config = match config {
-            Some(c) if c.enabled => c,
-            _ => return Ok(()),
+        let Some(config) = config.as_ref().filter(|c| c.enabled) else {
+            return Ok(());
         };
-
-        let emoji = match notification.severity {
-            NotificationSeverity::Info => "i",
-            NotificationSeverity::Warning => "!",
-            NotificationSeverity::Error => "X",
-            NotificationSeverity::Critical => "!!",
-        };
-
-        let text = format!(
-            "[{}] *{}*\n\n{}\n\n{}",
-            emoji,
-            notification.title,
-            notification.message,
-            chrono::DateTime::from_timestamp(notification.timestamp, 0)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_default()
+        let url = format!(
+            "https://api.telegram.org/bot{}/sendMessage",
+            config.bot_token
         );
-
-        for chat_id in &config.chat_ids {
-            let url = format!(
-                "https://api.telegram.org/bot{}/sendMessage",
-                config.bot_token
-            );
-
-            let body = serde_json::json!({
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "Markdown"
-            });
-
-            self.client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send to chat {}: {}", chat_id, e))?;
+        // Plain text on purpose: names seen on the network could carry markup.
+        let text = format!("[{}] {}\n{}", n.severity, n.title, n.message);
+        for chat_id in config.chat_ids.iter().filter(|c| !c.is_empty()) {
+            let body = serde_json::json!({ "chat_id": chat_id, "text": text });
+            deliver(self.client.post(&url).json(&body)).await?;
         }
-
         Ok(())
     }
 
-    async fn send_slack_safe(
+    async fn send_slack(
         &self,
         config: &Option<SlackConfig>,
-        notification: &NotificationMessage,
+        n: &NotificationMessage,
     ) -> Result<(), String> {
-        let config = match config {
-            Some(c) if c.enabled => c,
-            _ => return Ok(()),
+        let Some(config) = config.as_ref().filter(|c| c.enabled) else {
+            return Ok(());
         };
-
-        let color = match notification.severity {
+        let color = match n.severity {
             NotificationSeverity::Info => "#36a64f",
             NotificationSeverity::Warning => "#ff9800",
             NotificationSeverity::Error => "#f44336",
             NotificationSeverity::Critical => "#b71c1c",
         };
-
-        let payload = serde_json::json!({
+        let body = serde_json::json!({
             "attachments": [{
                 "color": color,
-                "title": notification.title,
-                "text": notification.message,
-                "footer": notification.source,
-                "ts": notification.timestamp
+                "title": n.title,
+                "text": n.message,
+                "mrkdwn_in": [],
+                "footer": n.source,
+                "ts": n.timestamp
             }]
         });
-
-        self.client
-            .post(&config.webhook_url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Slack webhook error: {}", e))?;
-
-        Ok(())
+        deliver(self.client.post(&config.webhook_url).json(&body)).await
     }
 
-    async fn send_email_safe(
+    async fn send_webhook(
         &self,
-        config: &Option<EmailConfig>,
-        notification: &NotificationMessage,
+        config: &Option<WebhookConfig>,
+        n: &NotificationMessage,
     ) -> Result<(), String> {
-        let config = match config {
-            Some(c) if c.enabled => c,
-            _ => return Ok(()),
+        let Some(config) = config.as_ref().filter(|c| c.enabled) else {
+            return Ok(());
         };
-
-        // Email sending requires SMTP library (not yet implemented).
-        // Log for now so callers know it was attempted.
-        tracing::info!(
-            "Email notification (SMTP not implemented): {} - {} to {:?}",
-            notification.title,
-            notification.message,
-            config.to_emails
-        );
-
-        Ok(())
+        let body = serde_json::json!({
+            "content": format!("[{}] {}\n{}", n.severity, n.title, n.message),
+            "allowed_mentions": { "parse": [] }
+        });
+        deliver(self.client.post(&config.url).json(&body)).await
     }
 
     pub fn get_config(&self) -> NotificationConfig {

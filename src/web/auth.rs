@@ -1,109 +1,148 @@
 use axum::{
     body::Body,
     extract::State,
-    http::Request,
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use std::sync::Arc;
 
+use crate::auth::JwtPayload;
 use crate::AppState;
 
-// ─── rotas públicas ─────────────────────────────────────────────────────────
+const COOKIE: &str = "sentinel_session";
+const COOKIE_MAX_AGE: u32 = 86_400;
 
-/// Rotas exatas que não exigem autenticação.
-const PUBLIC_EXACT: &[&str] = &[
-    "/api/v1/login",
-    "/api/v1/health",
-    "/api/login",
-    "/api/v1/refresh", // refresh valida o token internamente
-];
+/// Everything not listed here needs a session: a new route is born protected.
+fn is_public(path: &str) -> bool {
+    matches!(path, "/login" | "/api/v1/login" | "/api/v1/health") || path.starts_with("/static/")
+}
 
-/// Prefixos que não exigem autenticação.
-/// Nota: EventSource (SSE) não suporta headers customizados no browser,
-/// por isso /events fica público. Considere autenticação via query param em produção.
-const PUBLIC_PREFIXES: &[&str] = &["/events"];
+/// Changes a regular user may make. All the others are for administrators,
+/// whatever the handler itself checks.
+fn viewer_may_write(path: &str, user: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/logout" | "/api/v1/refresh" | "/api/v1/threatintel/lookup" | "/api/v1/dpi/inspect"
+    ) || path == format!("/api/v1/users/{user}/password")
+}
 
-// ─── middleware ─────────────────────────────────────────────────────────────
-
-/// Middleware de autenticação JWT.
-///
-/// Rotas HTML (sem prefixo `/api/`) são deixadas públicas intencionalmente —
-/// elas são shells de UI que não expõem dados sensíveis por si só.
-/// Toda ação destrutiva passa por uma rota `/api/` protegida.
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let uri = request.uri().path();
+    let path = request.uri().path();
+    let headers = request.headers();
+    let writes = !matches!(*request.method(), Method::GET | Method::HEAD);
 
-    // Apenas rotas /api/ exigem autenticação
-    if !uri.starts_with("/api/") {
+    // A browser always sends Origin on these requests. Programs that send a
+    // Bearer token are not exposed to cross-site requests.
+    if writes && bearer(headers).is_none() && !same_origin(headers) {
+        return forbidden("Requisição recusada: origem diferente");
+    }
+    if is_public(path) {
+        return next.run(request).await;
+    }
+    if path == "/metrics" && has_metrics_token(headers) {
         return next.run(request).await;
     }
 
-    // Rotas API públicas
-    if PUBLIC_EXACT.contains(&uri) {
-        return next.run(request).await;
+    let Some(user) = extract_token(headers).and_then(|t| state.auth.verify_token(&t)) else {
+        return if path.starts_with("/api/") || matches!(path, "/events" | "/metrics") {
+            unauthorized("Autenticação obrigatória")
+        } else {
+            Redirect::to("/login").into_response()
+        };
+    };
+    if writes && user.role != "admin" && !viewer_may_write(path, &user.sub) {
+        return forbidden("Acesso restrito a administradores");
     }
-    for prefix in PUBLIC_PREFIXES {
-        if uri.starts_with(prefix) {
-            return next.run(request).await;
-        }
-    }
+    next.run(request).await
+}
 
-    // Extrai e valida o Bearer token
-    let token = request
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
+/// `ALLOWED_ORIGINS` is only needed behind a proxy that rewrites Host.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(origin) = text(header::ORIGIN) else {
+        // No Origin and no cookie: not a browser acting for a signed-in user.
+        return !headers.contains_key(header::COOKIE);
+    };
+    let host = origin.split_once("://").map(|(_, h)| h);
+    host.is_some() && host == text(header::HOST)
+        || std::env::var("ALLOWED_ORIGINS")
+            .is_ok_and(|list| list.split(',').any(|o| o.trim() == origin))
+}
 
-    match token {
-        Some(t) if !t.is_empty() => {
-            if state.auth.verify_token(&t).is_some() {
-                next.run(request).await
-            } else {
-                unauthorized("Token inválido ou expirado")
-            }
-        }
-        _ => unauthorized("Autenticação obrigatória. Forneça um Bearer token."),
-    }
+/// Lets Prometheus in with its own token, which opens nothing else.
+fn has_metrics_token(headers: &HeaderMap) -> bool {
+    let Ok(expected) = std::env::var("SENTINEL_METRICS_TOKEN") else {
+        return false;
+    };
+    let given = bearer(headers).unwrap_or_default();
+    expected.len() >= 16
+        && expected.len() == given.len()
+        && expected
+            .bytes()
+            .zip(given.bytes())
+            .fold(0, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+pub fn cookie_secure() -> bool {
+    std::env::var("COOKIE_SECURE").is_ok_and(|v| v == "true")
+}
+
+/// Session cookie for `token`, or the one that erases it when `None`.
+pub fn session_cookie(token: Option<&str>) -> HeaderValue {
+    let secure = if cookie_secure() { "; Secure" } else { "" };
+    let (value, age) = match token {
+        Some(t) => (t, COOKIE_MAX_AGE),
+        None => ("", 0),
+    };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
+    ))
+    .expect("a JWT only has header-safe characters")
 }
 
 // ─── helpers de autorização (usados pelos handlers) ─────────────────────────
 
-/// Extrai o Bearer token do header `Authorization`.
-pub fn extract_token(headers: &axum::http::HeaderMap) -> Option<String> {
+fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
-        .get("authorization")
+        .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|s| s.to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Token do header `Authorization` (programas) ou do cookie (navegador).
+pub fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(token) = bearer(headers) {
+        return Some(token.to_string());
+    }
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, value)| *name == COOKIE && !value.is_empty())
+        .map(|(_, value)| value.to_string())
 }
 
 /// Verifica presença e validade do token. Retorna o payload ou uma `Response`
 /// 401 pronta para retornar do handler.
 #[allow(clippy::result_large_err)]
-pub fn require_auth(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<crate::auth::JwtPayload, Response> {
-    let token = extract_token(headers).ok_or_else(|| unauthorized("Autenticação obrigatória"))?;
-    state
-        .auth
-        .verify_token(&token)
-        .ok_or_else(|| unauthorized("Token inválido ou expirado"))
+pub fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<JwtPayload, Response> {
+    extract_token(headers)
+        .and_then(|t| state.auth.verify_token(&t))
+        .ok_or_else(|| unauthorized("Autenticação obrigatória"))
 }
 
 /// Igual a `require_auth`, mas exige role `admin`.
 #[allow(clippy::result_large_err)]
-pub fn require_admin(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<crate::auth::JwtPayload, Response> {
+pub fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<JwtPayload, Response> {
     let payload = require_auth(state, headers)?;
     if payload.role != "admin" {
         return Err(forbidden("Acesso restrito a administradores"));
@@ -113,18 +152,15 @@ pub fn require_admin(
 
 // ─── respostas de erro ───────────────────────────────────────────────────────
 
+fn refuse(status: StatusCode, msg: &str) -> Response {
+    let body = serde_json::json!({"success": false, "error": msg, "code": status.as_u16()});
+    (status, axum::Json(body)).into_response()
+}
+
 fn unauthorized(msg: &str) -> Response {
-    (
-        axum::http::StatusCode::UNAUTHORIZED,
-        axum::Json(serde_json::json!({"error": msg, "code": 401})),
-    )
-        .into_response()
+    refuse(StatusCode::UNAUTHORIZED, msg)
 }
 
 fn forbidden(msg: &str) -> Response {
-    (
-        axum::http::StatusCode::FORBIDDEN,
-        axum::Json(serde_json::json!({"error": msg, "code": 403})),
-    )
-        .into_response()
+    refuse(StatusCode::FORBIDDEN, msg)
 }

@@ -3,12 +3,22 @@ use parking_lot::RwLock;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::db::{Database, StoredUser};
 
 /// 24 horas de validade por token
 const JWT_EXPIRY_SECS: u64 = 86400;
-/// Máximo de tentativas de login antes do lockout
+/// Tentativas por usuário + endereço antes do bloqueio temporário.
 const MAX_LOGIN_ATTEMPTS: u32 = 10;
+/// Tentativas por endereço, somando todos os nomes de usuário.
+const MAX_ATTEMPTS_PER_IP: u32 = 30;
+const MAX_PASSWORD_LEN: usize = 128;
+/// Valores que já apareceram em documentação: qualquer pessoa os conhece.
+const PUBLISHED_PASSWORDS: &[&str] = &["Sentinel@2024", "Blackhole@2024"];
 /// Janela de lockout em segundos (5 minutos)
 const LOCKOUT_WINDOW_SECS: u64 = 300;
 
@@ -25,7 +35,16 @@ fn now_secs() -> u64 {
 /// Se não definida ou muito curta, gera um segredo aleatório e emite um warning —
 /// nesse caso todos os tokens são invalidados ao reiniciar o serviço.
 fn get_jwt_secret() -> Vec<u8> {
-    match std::env::var("SENTINEL_JWT_SECRET") {
+    match std::env::var("SENTINEL_JWT_SECRET")
+        .map_err(|_| ())
+        .and_then(|s| if s.is_empty() { Err(()) } else { Ok(s) })
+    {
+        Ok(secret) if secret.starts_with("mude_para") => {
+            tracing::warn!(
+                "SENTINEL_JWT_SECRET ainda é o texto de exemplo. Gerando um segredo aleatório."
+            );
+            generate_random_secret()
+        }
         Ok(secret) if secret.len() >= 32 => {
             tracing::info!("JWT secret carregado de SENTINEL_JWT_SECRET.");
             secret.into_bytes()
@@ -63,6 +82,14 @@ fn validate_password(password: &str) -> Result<(), String> {
     if password.len() < 8 {
         return Err("Senha deve ter pelo menos 8 caracteres".to_string());
     }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(format!(
+            "Senha deve ter no máximo {MAX_PASSWORD_LEN} caracteres"
+        ));
+    }
+    if PUBLISHED_PASSWORDS.contains(&password) {
+        return Err("Esta senha é pública. Escolha outra".to_string());
+    }
     if !password.chars().any(|c| c.is_uppercase()) {
         return Err("Senha deve conter pelo menos uma letra maiúscula".to_string());
     }
@@ -73,6 +100,26 @@ fn validate_password(password: &str) -> Result<(), String> {
         return Err("Senha deve conter pelo menos um caractere especial".to_string());
     }
     Ok(())
+}
+
+/// Aleatória e já dentro das regras de `validate_password`.
+fn random_password() -> String {
+    let body: String = rand::rngs::OsRng
+        .sample_iter(rand::distributions::Alphanumeric)
+        .take(20)
+        .map(char::from)
+        .collect();
+    format!("S7-{body}")
+}
+
+fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(content.as_bytes())
 }
 
 fn hash_password(password: &str) -> Result<String, String> {
@@ -108,6 +155,14 @@ pub enum UserRole {
 }
 
 impl UserRole {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "admin" => Some(UserRole::Admin),
+            "viewer" => Some(UserRole::Viewer),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             UserRole::Admin => "admin",
@@ -141,6 +196,7 @@ pub struct LoginResponse {
 pub struct UserInfo {
     pub username: String,
     pub role: String,
+    pub created_at: i64,
 }
 
 /// Claims armazenadas dentro do JWT.
@@ -150,6 +206,9 @@ pub struct JwtPayload {
     pub role: String,
     pub exp: usize,
     pub iat: usize,
+    /// Torna único cada token, mesmo dois emitidos no mesmo segundo.
+    #[serde(default)]
+    pub jti: String,
 }
 
 // ─── rate limiting ──────────────────────────────────────────────────────────
@@ -166,130 +225,174 @@ pub struct AuthManager {
     /// Mapa de tokens ativos: token → claims.
     /// Usado para implementar logout real (revogação de token).
     sessions: RwLock<HashMap<String, JwtPayload>>,
-    /// Controle de rate limiting por username.
+    /// Falhas de login, por "usuário@endereço" e por endereço.
     login_attempts: RwLock<HashMap<String, LoginAttemptRecord>>,
     jwt_secret: Vec<u8>,
+    db: Arc<Database>,
+    /// Conferido quando o usuário não existe, para o tempo de resposta não
+    /// revelar quais nomes são válidos.
+    dummy_hash: String,
+    initial_password_file: PathBuf,
+}
+
+/// Endereço usado no limite de tentativas. Em IPv6 vale a rede /64, porque
+/// um único cliente costuma controlar a faixa inteira.
+fn attempt_source(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        v4 => v4.to_string(),
+    }
 }
 
 impl AuthManager {
-    pub fn new() -> Self {
-        let jwt_secret = get_jwt_secret();
+    /// Carrega os usuários do banco. Na primeira execução cria o `admin` com
+    /// `SENTINEL_ADMIN_PASSWORD` ou, sem ela, com uma senha aleatória gravada
+    /// em um arquivo que só o dono lê.
+    pub fn new(db: Arc<Database>) -> Result<Self, String> {
+        let initial_password_file = db
+            .path()
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("senha-inicial-admin.txt");
+        let users = db
+            .load_users()?
+            .into_iter()
+            .map(|u| {
+                let user = User {
+                    role: UserRole::parse(&u.role).unwrap_or(UserRole::Viewer),
+                    username: u.username.clone(),
+                    password_hash: u.password_hash,
+                    created_at: u.created_at,
+                };
+                (u.username, user)
+            })
+            .collect::<HashMap<_, _>>();
+        let first_run = users.is_empty();
 
-        // Senha padrão configurável via env; warning se usar o padrão.
-        let default_password = std::env::var("SENTINEL_ADMIN_PASSWORD").unwrap_or_else(|_| {
-            tracing::warn!(
-                "SENTINEL_ADMIN_PASSWORD não definida. Usando senha padrão 'Sentinel@2024'. \
-                 ALTERE ESTA SENHA IMEDIATAMENTE em produção!"
-            );
-            "Sentinel@2024".to_string()
-        });
-
-        let default_password_hash = hash_password(&default_password)
-            .expect("Failed to hash default admin password — cannot start safely");
-
-        let mut users = HashMap::new();
-        users.insert(
-            "admin".to_string(),
-            User {
-                username: "admin".to_string(),
-                password_hash: default_password_hash,
-                role: UserRole::Admin,
-                created_at: now_secs() as i64,
-            },
-        );
-
-        Self {
+        let auth = Self {
             users: RwLock::new(users),
             sessions: RwLock::new(HashMap::new()),
             login_attempts: RwLock::new(HashMap::new()),
-            jwt_secret,
+            jwt_secret: get_jwt_secret(),
+            db,
+            dummy_hash: hash_password(&random_password())?,
+            initial_password_file,
+        };
+
+        let reset = std::env::var("SENTINEL_ADMIN_PASSWORD_RESET").is_ok_and(|v| v == "true");
+        if first_run || reset {
+            auth.set_initial_admin(std::env::var("SENTINEL_ADMIN_PASSWORD").ok())?;
         }
+        Ok(auth)
+    }
+
+    fn set_initial_admin(&self, configured: Option<String>) -> Result<(), String> {
+        let chosen = configured.filter(|p| !p.is_empty()).and_then(|p| {
+            validate_password(&p)
+                .inspect_err(|e| tracing::warn!("SENTINEL_ADMIN_PASSWORD recusada: {e}"))
+                .ok()
+                .map(|()| p)
+        });
+        let password = match chosen {
+            Some(p) => p,
+            None => {
+                let p = random_password();
+                write_private_file(&self.initial_password_file, &format!("{p}\n"))
+                    .map_err(|e| format!("Falha ao gravar a senha inicial: {e}"))?;
+                tracing::warn!(
+                    "Senha inicial do usuário admin gravada em {:?}. Entre e troque a senha.",
+                    self.initial_password_file
+                );
+                p
+            }
+        };
+        self.store_user(User {
+            username: "admin".to_string(),
+            password_hash: hash_password(&password)?,
+            role: UserRole::Admin,
+            created_at: now_secs() as i64,
+        })
+    }
+
+    /// Grava primeiro no banco: se falhar, a memória continua igual a ele.
+    fn store_user(&self, user: User) -> Result<(), String> {
+        self.db.save_user(&StoredUser {
+            username: user.username.clone(),
+            password_hash: user.password_hash.clone(),
+            role: user.role.as_str().to_string(),
+            created_at: user.created_at,
+        })?;
+        self.users.write().insert(user.username.clone(), user);
+        Ok(())
+    }
+
+    fn revoke_sessions(&self, username: &str) {
+        self.sessions.write().retain(|_, p| p.sub != username);
     }
 
     // ── rate limiting ──────────────────────────────────────────────────────
 
-    fn check_rate_limit(&self, username: &str) -> Result<(), String> {
+    fn check_rate_limit(&self, key: &str, max: u32) -> Result<(), String> {
+        let attempts = self.login_attempts.read();
+        if let Some(entry) = attempts.get(key) {
+            let age = now_secs().saturating_sub(entry.window_start);
+            if age <= LOCKOUT_WINDOW_SECS && entry.count >= max {
+                return Err(format!(
+                    "Muitas tentativas de login. Tente novamente em {} segundos.",
+                    LOCKOUT_WINDOW_SECS - age
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failed_attempt(&self, key: String) {
         let now = now_secs();
         let mut attempts = self.login_attempts.write();
-        let entry = attempts
-            .entry(username.to_string())
-            .or_insert(LoginAttemptRecord {
-                count: 0,
-                window_start: now,
-            });
-
-        // Reinicia janela se expirou
+        let entry = attempts.entry(key).or_insert(LoginAttemptRecord {
+            count: 0,
+            window_start: now,
+        });
         if now.saturating_sub(entry.window_start) > LOCKOUT_WINDOW_SECS {
             entry.count = 0;
             entry.window_start = now;
         }
-
-        if entry.count >= MAX_LOGIN_ATTEMPTS {
-            let remaining =
-                LOCKOUT_WINDOW_SECS.saturating_sub(now.saturating_sub(entry.window_start));
-            return Err(format!(
-                "Muitas tentativas de login. Tente novamente em {} segundos.",
-                remaining
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn record_failed_attempt(&self, username: &str) {
-        let now = now_secs();
-        let mut attempts = self.login_attempts.write();
-        let entry = attempts
-            .entry(username.to_string())
-            .or_insert(LoginAttemptRecord {
-                count: 0,
-                window_start: now,
-            });
         entry.count += 1;
-    }
-
-    fn clear_attempts(&self, username: &str) {
-        self.login_attempts.write().remove(username);
     }
 
     // ── login / logout ─────────────────────────────────────────────────────
 
     /// Autentica um usuário. Retorna `Err` com mensagem legível em caso de
-    /// credenciais inválidas ou rate limit atingido.
-    pub fn login(&self, request: LoginRequest) -> Result<LoginResponse, String> {
-        self.check_rate_limit(&request.username)?;
-
-        let users = self.users.read();
-        let user = users.get(&request.username);
-
-        // Realiza a verificação sempre (mesmo se usuário não existe) para
-        // evitar timing attacks que permitiriam enumerar usuários válidos.
-        let is_valid = match user {
-            Some(u) => verify_password(&request.password, &u.password_hash),
-            None => {
-                // Executa trabalho fictício para equalizar o tempo de resposta
-                let _ = verify_password(
-                    &request.password,
-                    "$argon2id$v=19$m=19456,t=2,p=1$dummysaltdummysalt$dummyhash000000000000000000000000000000000",
-                );
-                false
-            }
-        };
-
-        if !is_valid {
-            drop(users);
-            self.record_failed_attempt(&request.username);
-            // Mensagem genérica para não revelar qual campo está errado
-            return Err("Credenciais inválidas".to_string());
+    /// credenciais inválidas ou limite atingido. Calcula argon2: chame por
+    /// `spawn_blocking` em código assíncrono.
+    pub fn login(&self, request: LoginRequest, ip: IpAddr) -> Result<LoginResponse, String> {
+        let source = attempt_source(ip);
+        self.check_rate_limit(&source, MAX_ATTEMPTS_PER_IP)?;
+        let invalid = || "Credenciais inválidas".to_string();
+        if request.username.len() > 64 || request.password.len() > MAX_PASSWORD_LEN {
+            self.record_failed_attempt(source);
+            return Err(invalid());
         }
+        let key = format!("{}@{source}", request.username);
+        self.check_rate_limit(&key, MAX_LOGIN_ATTEMPTS)?;
 
-        let user = user.unwrap();
-        let role_str = user.role.as_str().to_string();
-        let username = user.username.clone();
-        drop(users);
-
-        self.clear_attempts(&request.username);
-        self.issue_token(username, role_str)
+        let user = self.users.read().get(&request.username).cloned();
+        let hash = user.as_ref().map_or(&self.dummy_hash, |u| &u.password_hash);
+        let matches = verify_password(&request.password, hash);
+        match user {
+            Some(user) if matches => {
+                self.login_attempts.write().remove(&key);
+                self.issue_token(user.username, user.role.as_str().to_string())
+            }
+            _ => {
+                self.record_failed_attempt(key);
+                self.record_failed_attempt(source);
+                Err(invalid())
+            }
+        }
     }
 
     /// Cria um novo par (token, LoginResponse) para o usuário/role informados.
@@ -303,6 +406,7 @@ impl AuthManager {
             role: role.clone(),
             exp: expiry,
             iat: now,
+            jti: format!("{:032x}", rand::random::<u128>()),
         };
 
         let token = encode(
@@ -317,7 +421,11 @@ impl AuthManager {
         Ok(LoginResponse {
             token,
             expires_at: expiry as u64,
-            user: UserInfo { username, role },
+            user: UserInfo {
+                created_at: self.users.read().get(&username).map_or(0, |u| u.created_at),
+                username,
+                role,
+            },
         })
     }
 
@@ -413,21 +521,17 @@ impl AuthManager {
         {
             return Err("Nome de usuário deve conter apenas letras, números, _ ou -".to_string());
         }
-        // Validate password complexity
         validate_password(&password)?;
 
-        let mut users = self.users.write();
-        if users.contains_key(&username) {
+        if self.users.read().contains_key(&username) {
             return Ok(false);
         }
-        let password_hash = hash_password(&password)?;
-        let user = User {
-            username: username.clone(),
-            password_hash,
+        self.store_user(User {
+            username,
+            password_hash: hash_password(&password)?,
             role,
             created_at: now_secs() as i64,
-        };
-        users.insert(username, user);
+        })?;
         Ok(true)
     }
 
@@ -438,6 +542,7 @@ impl AuthManager {
             .map(|u| UserInfo {
                 username: u.username.clone(),
                 role: u.role.as_str().to_string(),
+                created_at: u.created_at,
             })
             .collect()
     }
@@ -445,54 +550,155 @@ impl AuthManager {
     /// Verifica se `password` corresponde à senha atual do usuário (para
     /// exigir confirmação antes de troca de senha).
     pub fn verify_current_password(&self, username: &str, password: &str) -> bool {
-        self.users
+        let hash = self
+            .users
             .read()
             .get(username)
-            .map(|u| verify_password(password, &u.password_hash))
-            .unwrap_or(false)
+            .map(|u| u.password_hash.clone());
+        hash.is_some_and(|h| verify_password(password, &h))
     }
 
+    /// Troca a senha e encerra todas as sessões abertas do usuário.
     pub fn change_password(&self, username: &str, new_password: &str) -> Result<bool, String> {
-        // Validate password complexity
         validate_password(new_password)?;
-
-        let mut users = self.users.write();
-        if let Some(user) = users.get_mut(username) {
-            user.password_hash = hash_password(new_password)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        let Some(mut user) = self.users.read().get(username).cloned() else {
+            return Ok(false);
+        };
+        user.password_hash = hash_password(new_password)?;
+        self.store_user(user)?;
+        self.revoke_sessions(username);
+        if username == "admin" {
+            let _ = std::fs::remove_file(&self.initial_password_file);
         }
+        Ok(true)
+    }
+
+    fn is_last_admin(&self, username: &str) -> bool {
+        let users = self.users.read();
+        users
+            .get(username)
+            .is_some_and(|u| u.role == UserRole::Admin)
+            && users.values().filter(|u| u.role == UserRole::Admin).count() <= 1
+    }
+
+    /// Muda o papel do usuário e encerra as sessões dele.
+    pub fn set_role(&self, username: &str, role: UserRole) -> Result<bool, String> {
+        let Some(mut user) = self.users.read().get(username).cloned() else {
+            return Ok(false);
+        };
+        if role != UserRole::Admin && self.is_last_admin(username) {
+            return Err("Não é possível rebaixar o último administrador".to_string());
+        }
+        user.role = role;
+        self.store_user(user)?;
+        self.revoke_sessions(username);
+        Ok(true)
     }
 
     pub fn delete_user(&self, username: &str) -> Result<bool, String> {
-        let mut users = self.users.write();
-
-        // Count admins before deleting
-        let admin_count = users
-            .values()
-            .filter(|u| u.role == UserRole::Admin)
-            .count();
-
-        if let Some(user) = users.get(username) {
-            if user.role == UserRole::Admin && admin_count <= 1 {
-                return Err("Não é possível remover o último administrador".to_string());
-            }
-            users.remove(username);
-
-            // Also invalidate any active sessions for this user
-            let mut sessions = self.sessions.write();
-            sessions.retain(|_, payload| payload.sub != username);
-
-            Ok(true)
-        } else {
-            Ok(false)
+        if !self.users.read().contains_key(username) {
+            return Ok(false);
         }
+        if self.is_last_admin(username) {
+            return Err("Não é possível remover o último administrador".to_string());
+        }
+        self.db.delete_stored_user(username)?;
+        self.users.write().remove(username);
+        self.revoke_sessions(username);
+        Ok(true)
     }
 }
 
-impl Default for AuthManager {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    const PASSWORD: &str = "Correct#Horse9";
+
+    fn auth() -> (AuthManager, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::new(&dir.path().join("t.db")).unwrap());
+        let auth = AuthManager::new(db).unwrap();
+        auth.change_password("admin", PASSWORD).unwrap();
+        (auth, dir)
+    }
+
+    fn login(auth: &AuthManager, user: &str, password: &str) -> Result<LoginResponse, String> {
+        auth.login(
+            LoginRequest {
+                username: user.into(),
+                password: password.into(),
+            },
+            IP,
+        )
+    }
+
+    #[test]
+    fn published_password_is_replaced_on_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::new(&dir.path().join("t.db")).unwrap());
+        let auth = AuthManager::new(db).unwrap();
+        auth.set_initial_admin(Some("Sentinel@2024".into()))
+            .unwrap();
+        assert!(login(&auth, "admin", "Sentinel@2024").is_err());
+        let file = dir.path().join("senha-inicial-admin.txt");
+        let password = std::fs::read_to_string(&file).unwrap();
+        assert!(login(&auth, "admin", password.trim()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn users_survive_restart() {
+        let (first, _d) = auth();
+        first
+            .add_user("maria".into(), "Another#Pass9".into(), UserRole::Viewer)
+            .unwrap();
+        let second = AuthManager::new(first.db.clone()).unwrap();
+        assert!(login(&second, "admin", PASSWORD).is_ok());
+        assert_eq!(second.list_users().len(), 2);
+    }
+
+    #[test]
+    fn password_and_role_changes_end_sessions() {
+        let (auth, _d) = auth();
+        auth.add_user("maria".into(), "Another#Pass9".into(), UserRole::Admin)
+            .unwrap();
+        let token = login(&auth, "maria", "Another#Pass9").unwrap().token;
+        assert!(auth.verify_token(&token).is_some());
+        auth.set_role("maria", UserRole::Viewer).unwrap();
+        assert!(auth.verify_token(&token).is_none());
+        let token = login(&auth, "maria", "Another#Pass9").unwrap().token;
+        auth.change_password("maria", "Yet#Another7").unwrap();
+        assert!(auth.verify_token(&token).is_none());
+    }
+
+    #[test]
+    fn last_admin_is_kept() {
+        let (auth, _d) = auth();
+        assert!(auth.delete_user("admin").is_err());
+        assert!(auth.set_role("admin", UserRole::Viewer).is_err());
+    }
+
+    #[test]
+    fn lockout_is_per_address() {
+        let (auth, _d) = auth();
+        for _ in 0..MAX_LOGIN_ATTEMPTS {
+            assert!(login(&auth, "admin", "wrong").is_err());
+        }
+        assert!(login(&auth, "admin", PASSWORD)
+            .unwrap_err()
+            .starts_with("Muitas"));
+        // The real administrator, elsewhere, is not locked out.
+        let request = LoginRequest {
+            username: "admin".into(),
+            password: PASSWORD.into(),
+        };
+        assert!(auth.login(request, "198.51.100.1".parse().unwrap()).is_ok());
     }
 }

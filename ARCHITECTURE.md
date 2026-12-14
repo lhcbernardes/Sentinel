@@ -101,22 +101,24 @@ Network blocking via DNS sinkhole and firewall.
 - StevenBlack Hosts
 - Firebog lists
 
-### 5. Web Server (`src/web/`)
+- Blocked addresses are applied to INPUT and FORWARD, for IPv4 and IPv6. The result reported is the result of the command.
+
+### 5. Traps (`src/honeypot/`)
+
+Fake services. Each contact becomes a record (`trap_events`), an alert and a live event. Over the hourly limit the address becomes a candidate, and is blocked only if the policy is automatic and the address is public and not trusted.
+
+### 6. Web Server (`src/web/`)
 
 REST API and dashboard server.
 
-**Endpoints:**
-- `GET /` - Dashboard (HTMX + TailwindCSS)
-- `GET /blocking` - Blocking management UI
-- `GET /events` - Server-Sent Events stream
-- `GET /api/v1/*` - REST API v1
+- `routes.rs` - pages, files, live events (`/events`) and security headers
+- `auth.rs` - access control; every route is closed unless listed as public
+- `security_routes.rs` - traps, trusted and blocked addresses
+- `api_routes.rs` - the rest of `/api/v1`
 
-**API Features:**
-- JWT authentication
-- Rate limiting
-- CORS support
+The interface lives in `static/` and is compiled into the binary. One shell (`app.html`) serves every page; `js/app.js` picks the screen from the address and `js/core.js` holds the shared pieces, including the three languages. Text always enters the page as text nodes, never as HTML.
 
-### 6. Metrics (`src/metrics/`)
+### 7. Metrics (`src/metrics/`)
 
 Prometheus metrics export.
 
@@ -154,23 +156,18 @@ sniffer.set_alert_sender(alert_tx);
 - `devices` - Network devices
 - `packets` - Captured packet metadata
 - `alerts` - Security alerts
-- `blocklist` - Blocked domains/IPs
-- `traffic_stats` - Aggregated traffic stats
+- `trap_events` - Contacts with the traps (30 days)
+- `trusted_ips`, `blocked_ips` - Address lists
+- `users` - Accounts (Argon2 hashes)
+- `settings` - Choices made in the panel
 
 ## Configuration
 
-Environment variables control behavior:
-- `INTERFACE` - Network interface for capture
-- `SNIFFER_ENABLED` - Enable packet capture
-- `DNS_ENABLED` - Enable DNS sinkhole
-- `FIREWALL_ENABLED` - Enable firewall rules
+See the table in [README.md](README.md#configuration).
 
 ## Security Considerations
 
-1. **Privilege Separation** - Runs as root for packet capture
-2. **Input Validation** - All network inputs validated
-3. **Rate Limiting** - API endpoints protected
-4. **Secure Defaults** - Strong password hashing (Argon2)
+See [SECURITY.md](SECURITY.md).
 
 ## Performance
 
@@ -194,4 +191,4 @@ Environment variables control behavior:
 | pcap | Packet capture |
 | etherparse | Packet parsing |
 | rusqlite | Database |
-| askama | Template engine |
+| argon2, jsonwebtoken | Passwords and sessions |

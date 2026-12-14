@@ -13,9 +13,8 @@ categories = ["network-programming", "security", "web-services"]
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "signal"] }
 axum = "0.8"
-tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "validate-request", "trace", "compression-full"] }
-askama = "0.12"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "compression-full"] }
 
 pcap = "2"
 etherparse = "0.19"
@@ -52,6 +51,7 @@ url = "2"
 thiserror = "2"
 glob = "0.3"
 num_cpus = "1.16"
+sysinfo = { version = "0.30", default-features = false }
 memmap2 = "0.5"
 
 [dev-dependencies]

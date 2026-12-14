@@ -1,54 +1,42 @@
-version: '3.8'
+# Uso: cp .env.example .env, preencha e rode  docker compose up -d
+# O painel fica em http://IP-DO-SERVIDOR:8080. A senha inicial, se você não
+# definiu uma:  docker exec sentinel-rs cat /app/data/senha-inicial-admin.txt
 
 services:
   sentinel-rs:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     container_name: sentinel-rs
     image: sentinel-rs:latest
-    ports:
-      - "8080:8080"
-      - "53:53/udp"
-      - "53:53/tcp"
+    # Sem a rede do host, o Sentinel só enxergaria o tráfego do próprio Docker,
+    # as armadilhas não veriam o IP real do visitante e o bloqueio valeria só
+    # dentro do contêiner.
+    network_mode: host
+    env_file: .env
     environment:
-      - RUST_LOG=info
-      - SNIFFER_ENABLED=true
-      - DNS_ENABLED=false
-      - DNS_PORT=53
-      - FIREWALL_ENABLED=true
-      - INTERFACE=eth0
-      # Segurança: defina estas variáveis antes de iniciar em produção!
-      # SENTINEL_JWT_SECRET: segredo para assinar tokens JWT (mín. 32 chars)
-      # SENTINEL_ADMIN_PASSWORD: senha do usuário admin padrão
-      - SENTINEL_JWT_SECRET=${SENTINEL_JWT_SECRET:?Defina SENTINEL_JWT_SECRET com no mínimo 32 caracteres}
-      - SENTINEL_ADMIN_PASSWORD=${SENTINEL_ADMIN_PASSWORD:-Sentinel@2024}
+      - DB_PATH=/app/data/sentinel.db
+      - OUI_PATH=/app/data/oui.txt
       - GEOIP_DB_PATH=/app/data/GeoLite2-Country.mmdb
     volumes:
       - sentinel-data:/app/data
-      - sentinel-logs:/app/logs
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    # Impede que o processo ganhe novos privilégios (Security Best Practice)
+      - NET_ADMIN        # regras do iptables
+      - NET_RAW          # captura de pacotes
+      - NET_BIND_SERVICE # armadilhas e DNS em portas abaixo de 1024
+      - DAC_OVERRIDE     # ler o volume criado pela versão antiga (outro usuário)
+      - FOWNER           # restringir a leitura do banco nesse mesmo volume
     security_opt:
       - no-new-privileges:true
-    # Para capturar tráfego da rede física (não apenas do bridge do Docker),
-    # pode ser necessário usar 'network_mode: host' em vez de ports/networks.
-    # network_mode: host
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     deploy:
       resources:
         limits:
-          memory: 256M
-          cpus: '0.5'
+          memory: 512M
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    networks:
-      - sentinel-network
 
   prometheus:
     image: prom/prometheus:latest
@@ -59,6 +47,11 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    secrets:
+      - metrics_token
+    # O Sentinel usa a rede do host; daqui ele é alcançado por este nome.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -73,7 +66,7 @@ services:
     image: grafana/grafana:latest
     container_name: grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GF_ADMIN_USER:-admin}
       # Exige GF_ADMIN_PASSWORD via env var — não usa senha na imagem
@@ -108,7 +101,6 @@ services:
 
 volumes:
   sentinel-data:
-  sentinel-logs:
   prometheus-data:
   grafana-data:
   alertmanager-data:
@@ -116,3 +108,7 @@ volumes:
 networks:
   sentinel-network:
     name: sentinel-network
+
+secrets:
+  metrics_token:
+    environment: SENTINEL_METRICS_TOKEN

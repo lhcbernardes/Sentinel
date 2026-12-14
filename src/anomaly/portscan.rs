@@ -1,101 +1,52 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 
-const WINDOW_SECONDS: i64 = 5;
-const SYN_THRESHOLD: usize = 10;
-const NUM_SHARDS: usize = 16;
+const WINDOW_MS: i64 = 5_000;
+/// Different ports tried on the same machine within the window.
+const PORT_THRESHOLD: usize = 10;
 
-#[derive(Debug, Clone)]
-struct SynEntry {
-    timestamp: i64,
-    port: u16,
-}
-
-struct Shard {
-    syn_history: std::collections::HashMap<String, VecDeque<SynEntry>>,
-}
-
-impl Shard {
-    fn new() -> Self {
-        Self {
-            syn_history: std::collections::HashMap::new(),
-        }
-    }
-
-    fn check(&mut self, src_ip: &str, port: u16, is_syn: bool) -> Option<PortScanAlert> {
-        if !is_syn {
-            return None;
-        }
-
-        let now = chrono::Utc::now().timestamp_millis();
-        let entries = self.syn_history.entry(src_ip.to_string()).or_default();
-
-        entries.push_back(SynEntry {
-            timestamp: now,
-            port,
-        });
-
-        entries.retain(|e| now - e.timestamp < WINDOW_SECONDS * 1000);
-
-        if entries.len() >= SYN_THRESHOLD {
-            let ports: Vec<u16> = entries.iter().map(|e| e.port).collect();
-            entries.clear();
-
-            Some(PortScanAlert {
-                source_ip: src_ip.to_string(),
-                port_count: ports.len(),
-                ports,
-            })
-        } else {
-            None
-        }
-    }
-
-    fn cleanup(&mut self) {
-        let now = chrono::Utc::now().timestamp_millis();
-        self.syn_history.retain(|_, v| {
-            v.retain(|e| now - e.timestamp < WINDOW_SECONDS * 1000);
-            !v.is_empty()
-        });
-    }
-}
-
+/// Looks for one address trying many doors of the same machine.
+///
+/// Only new connections count, and only different ports: a busy site, or many
+/// connections to the same service, is not a scan.
+#[derive(Default)]
 pub struct PortScanDetector {
-    shards: Vec<RwLock<Shard>>,
+    /// (source, target) -> port -> last attempt
+    attempts: RwLock<HashMap<(String, String), HashMap<u16, i64>>>,
 }
 
 impl PortScanDetector {
     pub fn new() -> Self {
-        let shards = (0..NUM_SHARDS).map(|_| RwLock::new(Shard::new())).collect();
-        Self { shards }
+        Self::default()
     }
 
-    fn get_shard_index(ip: &str) -> usize {
-        ip.bytes()
-            .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
-            % NUM_SHARDS
-    }
-
-    pub fn check(&self, src_ip: &str, port: u16, is_syn: bool) -> Option<PortScanAlert> {
-        if !is_syn {
+    /// Call once per new connection.
+    pub fn check(&self, src_ip: &str, dst_ip: &str, port: u16) -> Option<PortScanAlert> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut attempts = self.attempts.write();
+        let ports = attempts
+            .entry((src_ip.to_string(), dst_ip.to_string()))
+            .or_default();
+        ports.insert(port, now);
+        ports.retain(|_, t| now - *t < WINDOW_MS);
+        if ports.len() < PORT_THRESHOLD {
             return None;
         }
-
-        let shard_idx = Self::get_shard_index(src_ip);
-        self.shards[shard_idx].write().check(src_ip, port, is_syn)
+        let ports: Vec<u16> = std::mem::take(ports).into_keys().collect();
+        Some(PortScanAlert {
+            source_ip: src_ip.to_string(),
+            port_count: ports.len(),
+            ports,
+        })
     }
 
     pub fn cleanup(&self) {
-        for shard in &self.shards {
-            shard.write().cleanup();
-        }
-    }
-}
-
-impl Default for PortScanDetector {
-    fn default() -> Self {
-        Self::new()
+        let now = chrono::Utc::now().timestamp_millis();
+        self.attempts.write().retain(|_, ports| {
+            ports.retain(|_, t| now - *t < WINDOW_MS);
+            !ports.is_empty()
+        });
     }
 }
 

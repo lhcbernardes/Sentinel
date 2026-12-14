@@ -1,60 +1,35 @@
-# Estágio de construção (Builder)
-FROM rust:1.75-bookworm AS builder
-
+# ── Construção ─────────────────────────────────────────
+FROM rust:1-bookworm AS builder
 WORKDIR /app
-
-# Instalar dependências do sistema para o build
-RUN apt-get update && apt-get install -y \
-    libpcap-dev \
-    build-essential \
-    pkg-config \
+RUN apt-get update && apt-get install -y --no-install-recommends libpcap-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Truque para cachear dependências: 
-# Copiar apenas os manifestos e buildar as dependências primeiro
+# Compila as dependências antes do código para reaproveitar o cache.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && \
-    echo "fn main() {}" > src/main.rs && \
-    echo "fn main() { fn _start() {} }" > src/lib.rs && \
-    cargo build --release && \
-    rm -rf src/
+COPY benches ./benches
+RUN mkdir src && echo "fn main() {}" > src/main.rs && touch src/lib.rs \
+    && cargo build --release --locked --bin sentinel-rs \
+    && rm -rf src
 
-# Agora copiar o código real e fazer o build final
+# A interface (static/) vai dentro do binário.
 COPY src ./src
-COPY templates ./templates
-RUN touch src/main.rs src/lib.rs && \
-    cargo build --release --bin sentinel-rs
+COPY static ./static
+RUN touch src/main.rs src/lib.rs && cargo build --release --locked --bin sentinel-rs
 
-# Estágio de execução (Runtime)
+# ── Execução ───────────────────────────────────────────
 FROM debian:bookworm-slim
-
-RUN apt-get update && apt-get install -y \
-    libpcap0.8 \
-    ca-certificates \
-    libcap2-bin \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpcap0.8 ca-certificates iptables curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -s /bin/bash sentinel
-
+    && mkdir -p /app/data
+COPY --from=builder /app/target/release/sentinel-rs /usr/local/bin/
 WORKDIR /app
 
-# Copiar binário e templates
-COPY --from=builder /app/target/release/sentinel-rs /usr/local/bin/
-COPY --from=builder /app/templates ./templates
-
-# Configurar permissões e diretórios
-RUN mkdir -p /app/logs /app/data && \
-    chown -R sentinel:sentinel /app && \
-    setcap 'cap_net_raw,cap_net_admin=eip' /usr/local/bin/sentinel-rs
-
-USER sentinel
-
-EXPOSE 8080 53/udp 53/tcp
-
-ENV RUST_LOG=info
-ENV SNIFFER_ENABLED=true
-ENV DNS_ENABLED=false
-ENV DNS_PORT=53
-ENV FIREWALL_ENABLED=true
-ENV INTERFACE=eth0
-
+# Roda como root porque o iptables é um programa à parte e não herda as
+# permissões dadas só ao binário. O docker-compose.yml retira todas as
+# capacidades do root, menos as que o serviço usa.
+ENV DB_PATH=/app/data/sentinel.db
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+    CMD curl -fsS http://127.0.0.1:8080/api/v1/health || exit 1
 ENTRYPOINT ["/usr/local/bin/sentinel-rs"]

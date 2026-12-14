@@ -1,213 +1,117 @@
 <div align="center">
-  <h1>Sentinel-RS 🛡️</h1>
-   
+  <h1>Sentinel-RS</h1>
+  <p><strong>Local network monitor, firewall, DNS filter and honeypots in a single Rust binary.</strong></p>
   <p>
-    <strong>High-performance, Next-Gen Local Network Security Monitor written in Rust.</strong>
-  </p>
-
-  <p>
-    <a href="https://github.com/lhcbernardes/Sentinel/actions"><img src="https://img.shields.io/github/actions/workflow/status/lhcbernardes/Sentinel/ci.yml?style=for-the-badge&logo=github-actions" alt="CI Status" /></a>
-    <a href="https://crates.io/crates/sentinel-rs"><img src="https://img.shields.io/crates/v/sentinel-rs?style=for-the-badge" alt="crates.io" /></a>
-    <img src="https://img.shields.io/github/languages/top/lhcbernardes/Sentinel?style=for-the-badge&logo=rust&logoColor=white" alt="Top Language" />
+    <a href="https://github.com/lhcbernardes/Sentinel/actions"><img src="https://img.shields.io/github/actions/workflow/status/lhcbernardes/Sentinel/ci.yml?style=for-the-badge&logo=github-actions" alt="CI status" /></a>
     <a href="https://github.com/lhcbernardes/Sentinel/blob/main/LICENSE"><img src="https://img.shields.io/github/license/lhcbernardes/Sentinel?style=for-the-badge" alt="License" /></a>
-  </p>
-
-  <p>
-    <a href="https://github.com/lhcbernardes/Sentinel/stars"><img src="https://img.shields.io/github/stars/lhcbernardes/Sentinel?style=for-the-badge&color=gold" alt="GitHub Stars" /></a>
-    <a href="https://github.com/lhcbernardes/Sentinel/network/members"><img src="https://img.shields.io/github/forks/lhcbernardes/Sentinel?style=for-the-badge&color=blue" alt="GitHub Forks" /></a>
-    <a href="https://github.com/lhcbernardes/Sentinel/issues"><img src="https://img.shields.io/github/issues/lhcbernardes/Sentinel?style=for-the-badge&color=red" alt="GitHub Issues" /></a>
-    <a href="https://github.com/lhcbernardes/Sentinel/pulls"><img src="https://img.shields.io/github/issues-pr/lhcbernardes/Sentinel?style=for-the-badge&color=orange" alt="GitHub PRs" /></a>
-  </p>
-
-  <p>
-    <a href="https://github.com/lhcbernardes/Sentinel"><img src="https://img.shields.io/badge/framework-Axum-000000?style=for-the-badge" alt="Axum Framework" /></a>
-    <a href="https://github.com/lhcbernardes/Sentinel"><img src="https://img.shields.io/badge/UI-TailwindCSS-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white" alt="Tailwind CSS" /></a>
-    <a href="https://github.com/lhcbernardes/Sentinel"><img src="https://img.shields.io/badge/security-JWT%20(HS256)-blue?style=for-the-badge&logo=jsonwebtokens" alt="JWT Secured" /></a>
-    <img src="https://img.shields.io/badge/SSE-Live%20Events-FF6B6B?style=for-the-badge" alt="Server-Sent Events" />
-  </p>
-
-  <p>
-    <img src="https://img.shields.io/badge/Maintained%3F-Yes-green?style=for-the-badge" alt="Maintained" />
-    <a href="https://github.com/lhcbernardes/Sentinel/graphs/contributors"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=for-the-badge" alt="PRs Welcome" /></a>
-    <img src="https://img.shields.io/badge/rust-1.70%2B-EF4A25?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Version" />
   </p>
 </div>
 
----
+![Overview screen with sample data: one insistent address waiting for a decision](docs/dashboard.png)
 
-## 📌 Overview
+## What it does
 
-Sentinel-RS is a lightweight but powerful localized network monitor that secures your connection against ransomware, port scans, malware, and trackers. 
+Sentinel-RS runs on a Linux machine that stays on (server, mini PC, Raspberry Pi) and answers one question: is my network fine, and if not, what do I do now? It merges the former Sentinel (monitor) and BlackHole Sentinel (honeypots) projects.
 
-Engineered entirely in **Rust**, it acts as a firewall manager, real-time packet sniffer, and robust DNS sinkhole—featuring a **Premium Glassmorphic Dashboard** complete with immersive neon charts and live event streaming.
+| Area | What you get |
+|------|--------------|
+| **Traps** | Fake SSH, Telnet, SMB, RDP and web login. Whoever touches them is recorded with country and what they tried. |
+| **Blocking** | Addresses blocked in `iptables`/`ip6tables` (Linux) or `pf` (macOS), by hand or automatically. Survives restarts. |
+| **Monitor** | Devices, live packets, protocols, port scans and password attempts. |
+| **DNS filter** | Blocks ads, trackers and malware for devices that use this server as DNS. Local names such as `printer.home`. |
+| **Threat lists** | Feodo Tracker, URLhaus and Prigent Malware, refreshed every 6 hours. |
+| **Warnings** | Telegram, Slack, Discord or any webhook. |
+| **Administration** | Admin and view-only users, backups, log, SIEM export, Prometheus metrics. English, Portuguese and Spanish. |
 
----
+Automatic blocking ships **off**: the panel shows who went over the limit and you decide. Devices on your own network, the router and trusted addresses are never blocked automatically.
 
-## ✨ Key Features
+### Not working yet
 
-### 🔍 Network Monitoring
-- **Packet Sniffer**: Real-time packet capture via low-level `pcap` with parallel processing.
-- **Intelligent Discovery**: Network device fingerprinting via MAC and OUI resolution.
-- **Deep Traffic Analysis**: Protocol tracking for TCP, UDP, and ICMP.
-- **DHCP Surveillance**: Tracks active allocations and leases locally.
+These screens save your choices but do not act on the network, and say so: parental control, device groups, alert rules and usage patterns. Country watch raises alerts, it does not block. E-mail warnings are not available. The DNS filter answers over UDP only.
 
-### 🚨 Anomaly Detection
-- **Port Scan Detection**: Actively hunts down internal and external aggressive port sweeps.
-- **Ransomware Deterrent**: Employs heuristic entropy data analysis for detecting cryptolocker behaviors.
-- **Live Visual Alerts**: Flashing UI glow alerts streamed smoothly via non-blocking SSE (Server-Sent Events).
+## Install
 
-### 🛡️ Active Prevention & Blocking
-- **DNS Sinkhole Engine**: Redirects queries for known malicious hostnames instantaneously.
-- **OS-Layer Firewall Integration**: Hooks dynamically to `pf` (macOS) and `iptables` (Linux) with non-blocking commands.
-- **Aggregated Threat Intel**:
-  - Pulls actively from fabriziosalmi/blacklists (+60 lists)
-  - StevenBlack, Firebog, and comprehensive Malware Domain lists.
+### Docker (recommended)
 
-### 🌐 Cybersecurity Web Interface
-- **Glassmorphism UI**: Beautiful, tactile front-end featuring backdrop-blurs, neon glow accents (`Inter` fonts), powered by **Tailwind CSS**.
-- **Askama Templating Engine**: Fully typed, lightning-fast HTML rendering natively from Rust structs.
-- **Live Dashboard Tracker**: Premium Chart.js instances designed without visual clutter, showing real-time metrics.
-- **Multi-language Support**: English, Portuguese, and Spanish translations built-in.
-
----
-
-## ⚡ Performance Optimizations
-
-Sentinel-RS is engineered for high throughput with the following parallelization strategies:
-
-| Component | Optimization | Benefit |
-|-----------|-------------|---------|
-| **Blocklist Updates** | Parallel downloads with semaphore (10 concurrent) | ~10x faster list updates |
-| **Network Scanner** | Parallel ping sweep with Rayon | 254 hosts in seconds |
-| **Packet Processing** | Worker pool (N cores) | Linear scaling with CPU cores |
-| **Firewall Commands** | Background thread dispatch | Non-blocking iptables/pfctl |
-| **Database** | Multi-row INSERT batching + WAL mode | 100x faster packet storage |
-| **Data Structures** | Pre-allocated HashMaps/HashSets | Zero reallocation overhead |
-
----
-
-## 🚀 Quick Start
-
-### 1. Requirements
-- **Rust 1.70+** installed
-- macOS or Linux OS natively supported
-- Root (Sudo) privileges required to run network capture (bpf/pcap).
-
-### 2. Environment Setup
-Clone the repository and prepare your private variables:
 ```bash
-git clone https://github.com/sentinel-rs/sentinel-rs.git
-cd sentinel-rs
 cp .env.example .env
 ```
-Make sure to replace `SENTINEL_JWT_SECRET` and `SENTINEL_ADMIN_PASSWORD` in your `.env` for production security!
 
-> **Default credentials:** `admin` / `Sentinel@2024`
-> Password requirements: min 8 chars, 1 uppercase, 1 digit, 1 special character.
+Fill in `SENTINEL_JWT_SECRET`, `SENTINEL_METRICS_TOKEN` and `GF_ADMIN_PASSWORD`, then:
 
-### 3. Build & Run
-
-#### macOS
 ```bash
-# Identificar interface de rede
-networksetup -listallhardwareports
-
-# Build
-cargo build
-
-# Run (sudo necessário para captura de pacotes)
-sudo -E INTERFACE=en0 cargo run
-
-# Ou usar script automático
-./run.sh mac
+docker compose up -d
 ```
 
-#### Linux
+To run only Sentinel, without Prometheus and Grafana: `docker compose up -d sentinel-rs`. The container uses the host network, otherwise it could not see your network nor block anything on it, and drops every privilege it does not need.
+
+### From source
+
+Needs Rust 1.85+, `libpcap` (`sudo apt install libpcap-dev`) and administrator permission for capture, firewall and traps.
+
 ```bash
-# Identificar interface de rede
-ip link show
-
-# Instalar dependências (Debian/Ubuntu)
-sudo apt install libpcap-dev
-
-# Build
-cargo build
-
-# Run (sudo necessário para captura de pacotes)
-sudo -E INTERFACE=eth0 cargo run
-
-# Ou usar script automático
-./run.sh linux
+./run.sh
 ```
 
-#### Windows
+To keep it running as a service on Linux, starting with the machine:
+
 ```bash
-# Instalar Npcap: https://npcap.com/dist/npcap.exe
-# Escolha "Install Npcap 1.0" (sem "Install WinPcap API Compatible" se não precisar)
-
-# Identificar interface (Execute como Administrador)
-ipconfig
-
-# Setar variável de ambiente para usar Npcap
-set INTERFACE="Ethernet"
-
-# Build
-cargo build
-
-# Run (executar como Administrador)
-set INTERFACE="Ethernet" && cargo run
-
-# Ou usar script automático
-run.bat
+cargo build --release && sudo ./scripts/install-service.sh
 ```
 
-#### ⚠️ Notas Importantes
-- **Sem sudo/admin**: O servidor web continua funcionando, mas o sniffer de pacotes mostrará erro de permissão.
-- **Interface padrão**: macOS usa `en0`, Linux usa `eth0`, Windows usa o nome do adaptador.
-- **Credenciais padrão**: `admin` / `Sentinel@2024`
+Settings go to `/etc/sentinel/sentinel.env` and data to `/var/lib/sentinel`. Run it again to update.
 
----
+### First sign-in
 
-## ⚙️ Configuration Variables
+Open `http://SERVER:8080` and sign in as `admin`. If you did not set `SENTINEL_ADMIN_PASSWORD`, a random password was written to `data/senha-inicial-admin.txt`:
 
-| Variable | Default (Fallback) | Description |
-|----------|---------|-------------|
-| `INTERFACE` | `auto` | Network interface to bind pcap to |
-| `DB_PATH` | `data/sentinel.db` | Directory path pointing to SQLite storage |
-| `LISTEN_ADDR` | `0.0.0.0:8080` | Port and address serving Axum HTTP server |
-| `SENTINEL_JWT_SECRET` | *Random Per Session* | Strong Base64 secret enforcing HS256 JWT tokens |
-| `SENTINEL_ADMIN_PASSWORD` | `Sentinel@2024` | Master password for RBAC Administrator Access (min 8 chars, 1 uppercase, 1 digit, 1 special) |
-| `SNIFFER_ENABLED` | `true` | Start backend packet tracking |
-| `FIREWALL_ENABLED`| `true` | Manipulate OS Firewall tables (iptables/pf) |
-| `DNS_ENABLED` | `false` | Turn on internal DNS resolution interception |
-
----
-
-## 📊 Deployment & Observability
-
-### Docker Deployment
 ```bash
-# Deploys Sentinel, Prometheus, Alertmanager, and Grafana Stack
-docker-compose up -d
+docker exec sentinel-rs cat /app/data/senha-inicial-admin.txt
 ```
 
-### Metrics
-- Application natively outputs metrics at `/metrics`.
-- Prometheus and Grafana instances hook into telemetry for comprehensive analytics charting.
+There is no default password. `Sentinel@2024`, published in earlier versions, is refused.
 
----
+## Configuration
 
-## 🛠 Tech Stack
+Set in `.env`; every option is explained in [.env.example](.env.example).
 
-- **Backend Logic**: Rust, Tokio (Async), Axum.
-- **Datastore Handling**: SQLite (`rusqlite`) with WAL mode.
-- **Templating**: Askama.
-- **Network Stack**: `pcap`, `etherparse`.
-- **Concurrency**: `rayon` (data parallelism), `crossbeam-channel` (message passing).
-- **Frontend Architecture**: Tailwind CSS 3.x, HTMX, AlpineJS (Animations/Transitions), Chart.js.
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SENTINEL_JWT_SECRET` | random at each start | Signs sessions (32+ characters) |
+| `SENTINEL_ADMIN_PASSWORD` | random, saved to file | First password of `admin` |
+| `SENTINEL_ADMIN_PASSWORD_RESET` | `false` | Applies the password above again |
+| `COOKIE_SECURE` | `false` | Turn on behind HTTPS |
+| `ALLOWED_ORIGINS` | empty | Panel addresses behind a reverse proxy |
+| `INTERFACE` | first available | Interface to capture |
+| `LISTEN_ADDR` | `0.0.0.0:8080` | Panel address |
+| `SNIFFER_ENABLED` | `true` | Packet capture |
+| `FIREWALL_ENABLED` | `true` | Firewall rules |
+| `FIREWALL_BACKEND` | `auto` | `simulated` shows blocks without applying them |
+| `HONEYPOT_ENABLED` | `true` | Traps |
+| `HONEYPOT_PORTS` | `22,23,445,3389` | Trap ports; busy ones are skipped |
+| `HONEYPOT_HTTP_PORT` | `80` | Fake login page, `0` turns it off |
+| `HONEYPOT_BIND` | `0.0.0.0` | Address the traps listen on |
+| `DNS_ENABLED` | `false` | DNS filter |
+| `DNS_PORT` / `DNS_UPSTREAM` | `53` / `1.1.1.1` | DNS port and the resolver for allowed names |
+| `GEOIP_DB_PATH` | `data/GeoLite2-Country.mmdb` | Country database (`scripts/setup_geoip.sh`) |
+| `THREAT_FEEDS_ENABLED` | `true` | Download threat lists |
+| `SENTINEL_WEBHOOK_URL` | empty | Discord or other webhook |
+| `SENTINEL_METRICS_TOKEN` | empty | Lets Prometheus read `/metrics` (16+ characters) |
 
----
+### Coming from BlackHole Sentinel
 
-## 📝 License
+Traps, scoring, trusted addresses, automatic blocking and Discord warnings are all here. Blocking works on the same rule, hits per hour. The old database is not imported: add your trusted addresses again in **Traps**.
 
-Distributed under the **Apache License, Version 2.0**. See `LICENSE` for more information.
+## Development
+
+```bash
+cargo test --all-features
+```
+
+The interface is plain HTML, CSS and JavaScript in `static/`, compiled into the binary. To try it without touching your firewall, use `FIREWALL_BACKEND=simulated` and high ports in `HONEYPOT_PORTS`.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md), [DESIGN.md](DESIGN.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -36,7 +36,14 @@ impl DnsRewriteManager {
         }
     }
 
-    pub fn add_record(&self, domain: String, ip: IpAddr, ttl: u32, enabled: bool, description: Option<String>) {
+    pub fn add_record(
+        &self,
+        domain: String,
+        ip: IpAddr,
+        ttl: u32,
+        enabled: bool,
+        description: Option<String>,
+    ) {
         let record = LocalDnsRecord {
             domain: domain.clone(),
             ip,
