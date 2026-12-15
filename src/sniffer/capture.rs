@@ -184,8 +184,10 @@ impl Sniffer {
                 },
             };
 
+            // Without a timeout the read waits for the next packet forever, and
+            // on a quiet network the stop flag below is never seen again.
             let cap = match Capture::from_device(device) {
-                Ok(c) => c,
+                Ok(c) => c.timeout(500),
                 Err(e) => {
                     tracing::error!("Failed to open device: {}", e);
                     return;
