@@ -58,6 +58,13 @@ impl DeviceManager {
             mac.to_lowercase()
         };
 
+        // A flood of forged addresses must not exhaust memory.
+        if self.devices.len() >= MAX_KNOWN
+            && !self.devices.contains_key(&mac_key)
+            && !self.known.contains_key(&mac_key)
+        {
+            return;
+        }
         let mut device = self.devices.entry(mac_key.clone()).or_insert_with(|| {
             if let Some((_, known)) = self.known.remove(&mac_key) {
                 return known;

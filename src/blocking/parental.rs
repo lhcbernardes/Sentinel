@@ -99,7 +99,9 @@ impl ParentalControl {
         for url in urls {
             match client.get(url).send().await {
                 Ok(response) => {
-                    if let Ok(content) = response.text().await {
+                    if let Ok(content) =
+                        super::blocklist::read_limited(response, 50 * 1024 * 1024).await
+                    {
                         let count = self.parse_blocklist(&content);
                         total_loaded += count;
                     }

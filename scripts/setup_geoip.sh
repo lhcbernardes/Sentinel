@@ -35,12 +35,20 @@ if [ -z "$LICENSE_KEY" ]; then
     exit 1
 fi
 
+case "$LICENSE_KEY" in
+    *[!A-Za-z0-9_]*)
+        echo "Error: the license key has characters that MaxMind keys do not have."
+        exit 1
+        ;;
+esac
+
 echo "Downloading GeoLite2-Country..."
 # Using the direct download link pattern for MaxMind
 URL="https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key=$LICENSE_KEY&suffix=tar.gz"
 
 TEMP_DIR=$(mktemp -d)
-curl -L "$URL" -o "$TEMP_DIR/geoip.tar.gz"
+# The address goes through standard input: in the arguments any local user would see the key.
+printf 'url = "%s"\n' "$URL" | curl -fL -K - -o "$TEMP_DIR/geoip.tar.gz"
 
 if [ $? -ne 0 ]; then
     echo "Failed to download database. Please check your license key."

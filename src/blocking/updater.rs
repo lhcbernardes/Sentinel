@@ -6,6 +6,10 @@ use tokio::sync::Semaphore;
 const BLACKLIST_URLS_URL: &str =
     "https://raw.githubusercontent.com/fabriziosalmi/blacklists/main/blacklists.fqdn.urls";
 
+/// The index lists addresses, one per line: it is small.
+const MAX_INDEX_BYTES: usize = 1024 * 1024;
+const MAX_INDEX_URLS: usize = 200;
+
 pub struct BlocklistUpdater {
     blocklist: Arc<Blocklist>,
 }
@@ -29,15 +33,13 @@ impl BlocklistUpdater {
             .await
             .map_err(|e| format!("Failed to fetch URL list: {}", e))?;
 
-        let content = response
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read response: {}", e))?;
+        let content = super::blocklist::read_limited(response, MAX_INDEX_BYTES).await?;
 
         let urls: Vec<String> = content
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
             .map(|s| s.trim().to_string())
+            .take(MAX_INDEX_URLS)
             .collect();
 
         tracing::info!("Found {} blocklist URLs to process in parallel", urls.len());

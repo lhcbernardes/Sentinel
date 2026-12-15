@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const NUM_SHARDS: usize = 16;
+/// Entries per shard: a flood of forged addresses must not exhaust memory.
+const MAX_PER_SHARD: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BruteForceAlert {
@@ -37,6 +39,12 @@ impl Shard {
     ) -> Option<BruteForceAlert> {
         let now = Utc::now();
         let key = (source_ip.to_string(), target_ip.to_string(), target_port);
+        if self.attempts.len() >= MAX_PER_SHARD && !self.attempts.contains_key(&key) {
+            self.cleanup();
+            if self.attempts.len() >= MAX_PER_SHARD {
+                return None;
+            }
+        }
         let entry = self.attempts.entry(key).or_insert((now, 0));
 
         if (now - entry.0).num_seconds() > self.window_secs {
@@ -114,5 +122,25 @@ impl BruteForceDetector {
 impl Default for BruteForceDetector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forged_sources_do_not_grow_a_shard_without_limit() {
+        let detector = BruteForceDetector::new();
+        for i in 0..NUM_SHARDS * MAX_PER_SHARD * 2 {
+            detector.check(
+                &format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+                "10.0.0.1",
+                22,
+            );
+        }
+        for shard in &detector.shards {
+            assert!(shard.read().attempts.len() <= MAX_PER_SHARD);
+        }
     }
 }

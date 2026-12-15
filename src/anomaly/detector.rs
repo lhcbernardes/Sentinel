@@ -153,10 +153,17 @@ impl std::fmt::Display for Severity {
     }
 }
 
+/// One alert per type and source in this window.
+const THROTTLE_WINDOW_MS: i64 = 60_000;
+const MAX_THROTTLED: usize = 20_000;
+
 pub struct AnomalyDetector {
     port_scan_detector: RwLock<PortScanDetector>,
     brute_force_detector: RwLock<BruteForceDetector>,
     recent_alerts: RwLock<VecDeque<Alert>>,
+    /// Last alert of each (type, source): a flood from one source must not push
+    /// the alerts of the others out of the channel.
+    last_sent: parking_lot::Mutex<std::collections::HashMap<(String, String), i64>>,
     alert_tx: broadcast::Sender<Alert>,
     packet_batch_size: usize,
     geoip: RwLock<Option<Arc<GeoIPService>>>,
@@ -169,6 +176,7 @@ impl AnomalyDetector {
             port_scan_detector: RwLock::new(PortScanDetector::new()),
             brute_force_detector: RwLock::new(BruteForceDetector::new()),
             recent_alerts: RwLock::new(VecDeque::with_capacity(MAX_ALERTS)),
+            last_sent: Default::default(),
             alert_tx,
             packet_batch_size: 128, // Process 128 packets at once
             geoip: RwLock::new(None),
@@ -195,6 +203,7 @@ impl AnomalyDetector {
             port_scan_detector: RwLock::new(PortScanDetector::new()),
             brute_force_detector: RwLock::new(BruteForceDetector::new()),
             recent_alerts: RwLock::new(VecDeque::with_capacity(MAX_ALERTS)),
+            last_sent: Default::default(),
             alert_tx,
             packet_batch_size,
             geoip: RwLock::new(None),
@@ -250,6 +259,9 @@ impl AnomalyDetector {
     }
 
     fn process_alert(&self, alert: Alert) {
+        if !self.first_in_window(&alert) {
+            return;
+        }
         info!("{}", alert.message);
         let mut alerts = self.recent_alerts.write();
         if alerts.len() >= MAX_ALERTS {
@@ -329,6 +341,26 @@ impl AnomalyDetector {
     pub fn cleanup(&self) {
         self.port_scan_detector.read().cleanup();
         self.brute_force_detector.write().cleanup();
+    }
+
+    /// True for the first alert of its type and source in the window.
+    fn first_in_window(&self, alert: &Alert) -> bool {
+        let now = alert.timestamp;
+        let mut last = self.last_sent.lock();
+        if last.len() >= MAX_THROTTLED {
+            last.retain(|_, t| now - *t < THROTTLE_WINDOW_MS);
+            if last.len() >= MAX_THROTTLED {
+                return false;
+            }
+        }
+        let key = (format!("{:?}", alert.alert_type), alert.source_ip.clone());
+        match last.get(&key) {
+            Some(t) if now - *t < THROTTLE_WINDOW_MS => false,
+            _ => {
+                last.insert(key, now);
+                true
+            }
+        }
     }
 
     pub fn get_recent_alerts(&self) -> Vec<Alert> {

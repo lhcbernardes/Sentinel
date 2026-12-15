@@ -307,11 +307,8 @@ async fn api_alerts_list(
 ) -> impl IntoResponse {
     let page = params.page.unwrap_or(1).clamp(1, 1000);
     let limit = params.limit.unwrap_or(50).min(500);
-    match blocking(move || state.database.get_alerts(page * limit)).await {
-        Ok(list) => {
-            let list: Vec<_> = list.into_iter().skip((page - 1) * limit).collect();
-            Json(ApiResponse::ok(list)).into_response()
-        }
+    match blocking(move || state.database.get_alerts_page(limit, (page - 1) * limit)).await {
+        Ok(list) => Json(ApiResponse::ok(list)).into_response(),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

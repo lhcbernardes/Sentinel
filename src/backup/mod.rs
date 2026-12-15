@@ -101,6 +101,13 @@ impl BackupManager {
         let backup_dir = PathBuf::from(&config.backup_path);
         std::fs::create_dir_all(&backup_dir)
             .map_err(|e| format!("Failed to create backup directory: {}", e))?;
+        // Blocked and trusted addresses: only the owner reads them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to protect backup directory: {}", e))?;
+        }
 
         let timestamp = chrono::Utc::now().timestamp();
         let filename = format!("sentinel-backup-{}.json", timestamp);
@@ -120,7 +127,7 @@ impl BackupManager {
         let json = serde_json::to_string_pretty(&backup_data)
             .map_err(|e| format!("Failed to serialize backup: {}", e))?;
 
-        std::fs::write(&filepath, &json)
+        write_private(&filepath, json.as_bytes())
             .map_err(|e| format!("Failed to write backup file: {}", e))?;
 
         let size_bytes = json.len() as u64;
@@ -240,6 +247,19 @@ impl Default for BackupManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Writes a new file that only the owner can read.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(data)
 }
 
 #[cfg(test)]

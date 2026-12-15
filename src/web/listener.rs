@@ -17,7 +17,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, Sleep};
 
 const MAX_CONNECTIONS: usize = 512;
-const MAX_PER_SOURCE: usize = 64;
+const MAX_PER_SOURCE: usize = 32;
+/// The last places go only to sources with few connections, so a handful of
+/// addresses cannot take them all and lock the administrator out.
+const RESERVED: usize = 128;
+const FEW: usize = 4;
 /// Live screens send a beat every 15 seconds, so they never reach this.
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
@@ -50,7 +54,8 @@ impl LimitedListener {
         let mut open = self.open.lock();
         let used = open.by_source.get(&source).copied().unwrap_or(0);
         let over = used >= MAX_PER_SOURCE && self.proxy != Some(ip.to_canonical());
-        if open.total >= MAX_CONNECTIONS || over {
+        let reserved_only = open.total >= MAX_CONNECTIONS - RESERVED && used >= FEW;
+        if open.total >= MAX_CONNECTIONS || over || reserved_only {
             return None;
         }
         open.total += 1;
@@ -194,6 +199,18 @@ mod tests {
         held.clear();
         assert_eq!(l.open.lock().total, 0);
         assert!(l.open.lock().by_source.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_few_sources_cannot_take_every_place() {
+        let (l, _) = listener(IDLE_LIMIT).await;
+        let mut held = Vec::new();
+        for i in 0..MAX_CONNECTIONS {
+            let ip: IpAddr = format!("192.0.2.{}", i % 50).parse().unwrap();
+            held.extend(l.take_slot(ip));
+        }
+        assert!(l.open.lock().total <= MAX_CONNECTIONS - RESERVED + 50 * FEW);
+        assert!(l.take_slot("198.51.100.7".parse().unwrap()).is_some());
     }
 
     #[tokio::test]

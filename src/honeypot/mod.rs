@@ -132,6 +132,15 @@ pub struct HoneypotManager {
     recorded: DashMap<IpAddr, (i64, u32)>,
 }
 
+/// Key of the per-source limits. In IPv6 one client usually holds a whole /64,
+/// so it counts as one source, as at the panel.
+fn trap_source(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1u128 << 64) - 1)).into()),
+        v4 => v4,
+    }
+}
+
 /// Gives the per-address connection slot back however the handler ends.
 struct IpSlot {
     manager: Arc<HoneypotManager>,
@@ -269,14 +278,15 @@ impl HoneypotManager {
                 continue;
             };
             let ip = addr.ip().to_canonical();
+            let source = trap_source(ip);
             let taken = self
                 .per_ip
-                .entry(ip)
+                .entry(source)
                 .or_insert_with(|| AtomicUsize::new(0))
                 .fetch_add(1, Ordering::Relaxed);
             let slot = IpSlot {
                 manager: self.clone(),
-                ip,
+                ip: source,
             };
             if taken >= MAX_CONNECTIONS_PER_IP {
                 continue;
@@ -303,7 +313,7 @@ impl HoneypotManager {
         let now = chrono::Utc::now();
         {
             let minute = now.timestamp() / 60;
-            let mut seen = self.recorded.entry(ip).or_insert((minute, 0));
+            let mut seen = self.recorded.entry(trap_source(ip)).or_insert((minute, 0));
             if seen.0 != minute {
                 *seen = (minute, 0);
             }
@@ -558,6 +568,15 @@ fn http_username(req: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_ipv6_network_is_one_trap_source() {
+        let a = trap_source("2001:db8:1:2:aaaa::1".parse().unwrap());
+        assert_eq!(a, trap_source("2001:db8:1:2:bbbb::9".parse().unwrap()));
+        assert_ne!(a, trap_source("2001:db8:1:3::1".parse().unwrap()));
+        let v4: IpAddr = "203.0.113.1".parse().unwrap();
+        assert_eq!(trap_source(v4), v4);
+    }
     use crate::blocking::Blocklist;
 
     fn manager(mode: IpsMode) -> (Arc<HoneypotManager>, tempfile::TempDir) {

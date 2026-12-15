@@ -16,8 +16,26 @@ pub struct Database {
     path: std::path::PathBuf,
 }
 
+/// Devices not seen for this long leave the database.
+const DEVICE_RETENTION_MS: i64 = 180 * 86_400_000;
+
 impl Database {
     pub fn new(path: &Path) -> Result<Self, String> {
+        // Created private before SQLite opens it: no moment where others can read it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path);
+            if let Err(e) = created {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("Failed to create database file: {}", e));
+                }
+            }
+        }
         let conn = Connection::open(path).map_err(|e| format!("Failed to open database: {}", e))?;
 
         // The file holds password hashes and the network history.
@@ -350,16 +368,21 @@ impl Database {
     }
 
     pub fn get_alerts(&self, limit: usize) -> Result<Vec<Alert>, String> {
+        self.get_alerts_page(limit, 0)
+    }
+
+    /// One page of alerts, newest first: only the rows of the page are read.
+    pub fn get_alerts_page(&self, limit: usize, offset: usize) -> Result<Vec<Alert>, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT id, timestamp, alert_type, source_ip, target_ip, message, severity
-             FROM alerts ORDER BY timestamp DESC LIMIT ?1",
+             FROM alerts ORDER BY timestamp DESC LIMIT ?1 OFFSET ?2",
             )
             .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
         let alerts = stmt
-            .query_map([limit as i64], |row| {
+            .query_map([limit as i64, offset as i64], |row| {
                 let alert_type: String = row.get(2)?;
                 let severity: String = row.get(6)?;
 
@@ -415,6 +438,14 @@ impl Database {
             .map_err(|e| {
                 let _ = conn.execute_batch("ROLLBACK");
                 format!("Failed to cleanup alerts: {}", e)
+            })?;
+
+        // Devices gone for half a year: a forged address flood must not stay forever.
+        let device_cutoff = chrono::Utc::now().timestamp_millis() - DEVICE_RETENTION_MS;
+        conn.execute("DELETE FROM devices WHERE last_seen < ?", [device_cutoff])
+            .map_err(|e| {
+                let _ = conn.execute_batch("ROLLBACK");
+                format!("Failed to cleanup devices: {}", e)
             })?;
 
         conn.execute_batch("COMMIT")

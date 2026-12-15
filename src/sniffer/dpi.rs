@@ -140,9 +140,13 @@ impl DpiEngine {
             email_regex: regex::Regex::new(r"[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}").unwrap(),
             phone_regex: regex::Regex::new(r"\b\d{3}[-.]?\d{3}[-.]?\d{4}\b").unwrap(),
             cpf_regex: regex::Regex::new(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b").unwrap(),
-            credit_card_regex: regex::Regex::new(r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b")
+            // ASCII only: Unicode digits would match too and are several bytes long.
+            credit_card_regex: regex::Regex::new(
+                r"(?-u:\b)[0-9]{4}[- \t]?[0-9]{4}[- \t]?[0-9]{4}[- \t]?[0-9]{4}(?-u:\b)",
+            )
+            .unwrap(),
+            ssn_regex: regex::Regex::new(r"(?-u:\b)[0-9]{3}[- \t]?[0-9]{2}[- \t]?[0-9]{4}(?-u:\b)")
                 .unwrap(),
-            ssn_regex: regex::Regex::new(r"\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b").unwrap(),
             password_regex: regex::Regex::new(r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+").unwrap(),
             api_key_regex: regex::Regex::new(r"(?i)(api[_-]?key|apikey)\s*[=:]\s*[\w-]{20,}")
                 .unwrap(),
@@ -216,7 +220,7 @@ impl DpiEngine {
         if let Some(m) = self.credit_card_regex.find(data) {
             results.push(SensitiveData {
                 data_type: "Credit Card".to_string(),
-                value: format!("****-****-****-{}", &m.as_str()[12..]),
+                value: format!("****-****-****-{}", last_chars(m.as_str(), 4)),
                 start: m.start(),
                 end: m.end(),
             });
@@ -225,7 +229,7 @@ impl DpiEngine {
         if let Some(m) = self.ssn_regex.find(data) {
             results.push(SensitiveData {
                 data_type: "SSN".to_string(),
-                value: format!("***-**-{}", &m.as_str()[m.len() - 4..]),
+                value: format!("***-**-{}", last_chars(m.as_str(), 4)),
                 start: m.start(),
                 end: m.end(),
             });
@@ -301,8 +305,30 @@ impl Default for DpiEngine {
     }
 }
 
+/// The last `n` characters, never cut inside one.
+fn last_chars(s: &str, n: usize) -> &str {
+    let start = s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i);
+    &s[start..]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unicode_digits_do_not_break_the_masks() {
+        use base64::Engine;
+        let dpi = super::DpiEngine::new();
+        for text in [
+            "12345678901\u{663}2345",
+            "123-45-678\u{967}",
+            "4111 1111 1111 1111",
+        ] {
+            let data = base64::engine::general_purpose::STANDARD.encode(text);
+            dpi.inspect(&data, "http");
+        }
+        assert_eq!(super::last_chars("ab\u{663}cd", 4), "b\u{663}cd");
+        assert_eq!(super::last_chars("ab", 4), "ab");
+    }
+
     use super::*;
 
     #[test]

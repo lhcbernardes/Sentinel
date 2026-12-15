@@ -217,10 +217,7 @@ impl Blocklist {
             return Err("Private/internal URLs are not allowed".to_string());
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+        let client = public_client(Duration::from_secs(30))?;
 
         let response = client
             .get(url)
@@ -239,15 +236,7 @@ impl Blocklist {
             }
         }
 
-        let content = response
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read response: {}", e))?;
-
-        // Also check actual downloaded size
-        if content.len() as u64 > Self::MAX_BLOCKLIST_DOWNLOAD_BYTES {
-            return Err("Blocklist response body exceeds maximum allowed size".to_string());
-        }
+        let content = read_limited(response, Self::MAX_BLOCKLIST_DOWNLOAD_BYTES as usize).await?;
 
         let domains = Self::parse_blocklist(&content);
 
@@ -428,32 +417,94 @@ impl Blocklist {
         }
 
         // Try to parse as IP address for comprehensive range checking
-        let ip = host
-            .trim_start_matches('[')
+        host.trim_start_matches('[')
             .trim_end_matches(']')
-            .parse::<IpAddr>();
-
-        if let Ok(addr) = ip {
-            return match addr {
-                IpAddr::V4(v4) => {
-                    v4.is_loopback()           // 127.0.0.0/8
-                        || v4.is_private()     // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-                        || v4.is_link_local()  // 169.254.0.0/16
-                        || v4.is_unspecified() // 0.0.0.0
-                }
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()  // ::1
-                        || v6.is_unspecified()  // ::
-                        // fc00::/7 — Unique Local Addresses
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        // fe80::/10 — Link-Local
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            };
-        }
-
-        false
+            .parse::<IpAddr>()
+            .is_ok_and(is_private_ip)
     }
+}
+
+/// Addresses a download must never reach: this machine and the networks around it.
+pub(crate) fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10, shared by carriers
+                || o[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
+        }
+    }
+}
+
+/// Resolves names and refuses any that points inside the network, also after
+/// a redirect and when the name changes its answer between two lookups.
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| is_private_ip(a.ip())) {
+                return Err(format!("{host} points to a private address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// HTTP client for lists from the internet: public addresses only.
+pub(crate) fn public_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .dns_resolver(std::sync::Arc::new(PublicResolver))
+        // The resolver does not see an address written in the URL: check it here.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let private = attempt
+                .url()
+                .host_str()
+                .is_none_or(Blocklist::is_private_host);
+            if private || attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
+/// Reads the body up to `max` bytes; a longer or endless body is refused.
+pub(crate) async fn read_limited(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<String, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read response: {}", e))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err("Response body exceeds maximum allowed size".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 impl Default for Blocklist {
